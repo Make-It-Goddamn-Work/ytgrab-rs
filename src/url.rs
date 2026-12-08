@@ -78,15 +78,20 @@ pub fn parse(input: &str) -> Result<Target> {
 
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
-            "v" => video_id = Some(v.to_string()),
-            "list" => playlist_id = Some(v.to_string()),
+            "v" if !v.is_empty() => video_id = Some(v.to_string()),
+            "list" if !v.is_empty() => playlist_id = Some(v.to_string()),
             _ => {}
         }
     }
 
     match host {
         "youtu.be" => {
-            let id = path.trim_start_matches('/').to_string();
+            let id = path
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
             if id.is_empty() {
                 return Err(Error::UnsupportedUrl(input.to_string()));
             }
@@ -108,6 +113,12 @@ pub fn parse(input: &str) -> Result<Target> {
                 }
                 Some("shorts") | Some("embed") | Some("live") | Some("v") => {
                     if let Some(id) = segments.get(1) {
+                        // /embed/videoseries?list=... is a playlist, not a video.
+                        if *id == "videoseries" {
+                            if let Some(list) = playlist_id {
+                                return Ok(Target::Playlist { id: list });
+                            }
+                        }
                         return Ok(Target::Video {
                             id: (*id).to_string(),
                             playlist: playlist_id,
@@ -131,22 +142,28 @@ pub fn parse(input: &str) -> Result<Target> {
                     });
                 }
                 Some("channel") => {
+                    let Some(name) = segments.get(1) else {
+                        return Err(Error::UnsupportedUrl(input.to_string()));
+                    };
                     let tab = segments
                         .get(2)
                         .and_then(|s| ChannelTab::from_path(s))
                         .unwrap_or(ChannelTab::Videos);
                     return Ok(Target::Channel {
-                        url: format!("https://www.youtube.com/channel/{}", segments[1]),
+                        url: format!("https://www.youtube.com/channel/{name}"),
                         tab,
                     });
                 }
                 Some("c") | Some("user") => {
+                    let Some(name) = segments.get(1) else {
+                        return Err(Error::UnsupportedUrl(input.to_string()));
+                    };
                     let tab = segments
                         .get(2)
                         .and_then(|s| ChannelTab::from_path(s))
                         .unwrap_or(ChannelTab::Videos);
                     return Ok(Target::Channel {
-                        url: format!("https://www.youtube.com/{}/{}", segments[0], segments[1]),
+                        url: format!("https://www.youtube.com/{}/{name}", segments[0]),
                         tab,
                     });
                 }

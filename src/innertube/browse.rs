@@ -172,20 +172,35 @@ pub async fn resolve_channel(it: &InnerTube, url: &str) -> Result<Channel> {
     Ok(Channel { id: browse_id, params })
 }
 
-/// The playlist that holds every video a channel uploaded.
+/// The playlist that holds a channel's videos.
 ///
-/// It is the channel id with `UC` swapped for `UU`.
-pub fn uploads_playlist_id(channel_id: &str) -> String {
-    if let Some(rest) = channel_id.strip_prefix("UC") {
-        format!("UU{rest}")
-    } else {
-        channel_id.to_string()
+/// The channel id starts with `UC`; the prefixes below select what kind of
+/// content comes back:
+///
+/// | prefix | content |
+/// |---|---|
+/// | `UU` | uploads |
+/// | `UUSH` | shorts |
+/// | `UULV` | live streams |
+pub fn channel_playlist_id(channel_id: &str, tab: crate::url::ChannelTab) -> String {
+    use crate::url::ChannelTab;
+    let Some(rest) = channel_id.strip_prefix("UC") else {
+        return channel_id.to_string();
+    };
+    match tab {
+        ChannelTab::Videos | ChannelTab::Playlists => format!("UU{rest}"),
+        ChannelTab::Shorts => format!("UUSH{rest}"),
+        ChannelTab::Streams => format!("UULV{rest}"),
     }
 }
 
 /// The videos of a channel, in the same shape as a playlist.
-pub async fn channel_videos(it: &InnerTube, channel_id: &str) -> Result<Vec<PlaylistItem>> {
-    let playlist_id = uploads_playlist_id(channel_id);
+pub async fn channel_videos(
+    it: &InnerTube,
+    channel_id: &str,
+    tab: crate::url::ChannelTab,
+) -> Result<Vec<PlaylistItem>> {
+    let playlist_id = channel_playlist_id(channel_id, tab);
     playlist(it, &playlist_id).await
 }
 
@@ -301,5 +316,24 @@ fn collect_playlists(value: &Value, out: &mut Vec<(String, String)>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::url::ChannelTab;
+
+    #[test]
+    fn the_tabs_pick_different_playlists() {
+        let id = "UCBR8-60-B28hp2BmDPdntcQ";
+        assert_eq!(channel_playlist_id(id, ChannelTab::Videos), "UUBR8-60-B28hp2BmDPdntcQ");
+        assert_eq!(channel_playlist_id(id, ChannelTab::Shorts), "UUSHBR8-60-B28hp2BmDPdntcQ");
+        assert_eq!(channel_playlist_id(id, ChannelTab::Streams), "UULVBR8-60-B28hp2BmDPdntcQ");
+    }
+
+    #[test]
+    fn an_unknown_id_is_left_alone() {
+        assert_eq!(channel_playlist_id("XX123", ChannelTab::Videos), "XX123");
     }
 }

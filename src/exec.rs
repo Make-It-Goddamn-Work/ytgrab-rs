@@ -25,7 +25,9 @@ pub async fn run(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let rendered = crate::output::render(command, &vars);
+    // yt-dlp also accepts "{}" for the file path.
+    let command = command.replace("{}", &path.to_string_lossy());
+    let rendered = crate::output::render(&command, &vars);
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&rendered)

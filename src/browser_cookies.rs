@@ -13,7 +13,7 @@
 //! needs a running D-Bus session. When it is not reachable we say so rather
 //! than failing cryptically.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
@@ -86,14 +86,6 @@ impl BrowserProfile {
         candidates.into_iter().find(|p| p.exists())
     }
 
-    fn local_state(&self) -> Option<PathBuf> {
-        let p = self.root.join("Local State");
-        if p.exists() {
-            Some(p)
-        } else {
-            None
-        }
-    }
 }
 
 /// Ask the OS keyring for the browser's encryption password.
@@ -125,72 +117,67 @@ fn pbkdf2_sha1(password: &[u8], salt: &[u8]) -> [u8; 16] {
     key
 }
 
-fn decrypt_v11(encrypted_key_b64: &str, password: &[u8]) -> Result<[u8; 16]> {
-    use base64::Engine;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(encrypted_key_b64)
-        .map_err(|e| Error::other(format!("bad encrypted_key in Local State: {e}")))?;
-    let raw = raw.strip_prefix(b"DPAPI").unwrap_or(&raw);
-    if raw.len() < 16 {
-        return Err(Error::other("encrypted_key is too short"));
-    }
-    let mut buf = raw.to_vec();
-    let mut key = [0u8; 16];
-    // On Linux the keyring password is used directly as the AES key.
-    let mut pwd = [0u8; 16];
-    let take = password.len().min(16);
-    pwd[..take].copy_from_slice(&password[..take]);
-    let dec = Aes128CbcDec::new_from_slices(&pwd, IV)
-        .map_err(|_| Error::other("bad key length"))?;
-    let plain = dec
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| Error::other("could not decrypt the browser key"))?;
-    key.copy_from_slice(&plain[..16]);
-    Ok(key)
+/// The fixed password Chromium uses for `v10` cookies on Linux.
+const V10_PASSWORD: &[u8] = b"peanuts";
+
+/// The AES key for `v10` cookies: a fixed password on Linux.
+fn v10_key() -> [u8; 16] {
+    pbkdf2_sha1(V10_PASSWORD, SALT)
 }
 
-/// The AES key for `v10` cookies.
-fn v10_key(password: &[u8]) -> [u8; 16] {
+/// The AES key for `v11` cookies: the keyring password.
+fn v11_key(password: &[u8]) -> [u8; 16] {
     pbkdf2_sha1(password, SALT)
 }
 
-/// Decrypt a single cookie value, given both possible keys.
+/// Decrypt a single cookie value.
+///
+/// `host_key` and `db_version` matter because recent Chromium versions put a
+/// SHA-256 of the cookie's domain in front of the value (database version 24
+/// and later), which has to be removed again.
 fn decrypt_value(
     encrypted: &[u8],
-    v10: Option<&[u8; 16]>,
+    v10: &[u8; 16],
     v11: Option<&[u8; 16]>,
+    host_key: &str,
+    db_version: i64,
 ) -> Result<Vec<u8>> {
+    use sha2::Digest;
+
     if encrypted.is_empty() {
         return Ok(Vec::new());
     }
-    if encrypted.starts_with(b"v10") {
-        let key = v10.ok_or_else(|| Error::other("no v10 key available"))?;
-        let body = &encrypted[3..];
-        let mut buf = body.to_vec();
-        let dec = Aes128CbcDec::new_from_slices(key, IV)
-            .map_err(|_| Error::other("bad key length"))?;
-        let plain = dec
-            .decrypt_padded_mut::<Pkcs7>(&mut buf)
-            .map_err(|_| Error::other("cookie decryption failed (wrong key)"))?;
-        return Ok(plain[3..].to_vec());
-    }
-    if encrypted.starts_with(b"v11") {
-        let key = v11.ok_or_else(|| Error::other("no v11 key available"))?;
-        let body = &encrypted[3..];
-        let mut buf = body.to_vec();
-        let dec = Aes128CbcDec::new_from_slices(key, IV)
-            .map_err(|_| Error::other("bad key length"))?;
-        let plain = dec
-            .decrypt_padded_mut::<Pkcs7>(&mut buf)
-            .map_err(|_| Error::other("cookie decryption failed (wrong key)"))?;
-        return Ok(plain[3..].to_vec());
-    }
-    if encrypted.starts_with(b"v20") {
+
+    let (key, body) = if let Some(body) = encrypted.strip_prefix(b"v10") {
+        (v10, body)
+    } else if let Some(body) = encrypted.strip_prefix(b"v11") {
+        (
+            v11.ok_or_else(|| Error::other("no v11 key available"))?,
+            body,
+        )
+    } else if encrypted.starts_with(b"v20") {
         return Err(Error::other(
-            "v20 (app-bound) cookies are not supported — this is a Windows-only scheme",
+            "v20 (app-bound) cookies are not supported",
         ));
+    } else {
+        return Err(Error::other("unknown cookie encryption version"));
+    };
+
+    let mut buf = body.to_vec();
+    let dec = Aes128CbcDec::new_from_slices(key, IV)
+        .map_err(|_| Error::other("bad key length"))?;
+    let plain = dec
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| Error::other("cookie decryption failed (wrong key)"))?;
+
+    // Since database version 24 the plaintext starts with the domain hash.
+    if db_version >= 24 && plain.len() >= 32 {
+        let digest = sha2::Sha256::digest(host_key.as_bytes());
+        if plain[..32] == digest[..] {
+            return Ok(plain[32..].to_vec());
+        }
     }
-    Err(Error::other("unknown cookie encryption version"))
+    Ok(plain.to_vec())
 }
 
 /// Read and decrypt every cookie of a Chromium browser.
@@ -200,36 +187,55 @@ pub fn chromium_cookies(browser: &str) -> Result<Vec<BrowserCookie>> {
         .cookies_db()
         .ok_or_else(|| Error::other("no Cookies database found (browser never ran?)"))?;
 
-    // The keyring password is needed for both schemes.
-    let password = keyring_password(&profile.keyring_app)?;
-
-    // v11 key, if the browser stores one.
-    let v11 = match profile.local_state() {
-        Some(path) => read_local_state_key(&path)
-            .and_then(|b64| decrypt_v11(&b64, &password).ok()),
-        None => None,
-    };
-    let v10 = v10_key(&password);
+    // v10 uses a fixed password, v11 the keyring one. The keyring is only
+    // asked for when there is a v11 cookie, so v10-only setups still work
+    // without a running keyring.
+    let v10 = v10_key();
 
     // Chromium keeps the database locked while the browser runs; copy it.
     let tmp = tempdir_path();
     std::fs::copy(&db, &tmp)?;
 
     let conn = Connection::open(&tmp)?;
+
+    // The schema version decides whether the value is prefixed with the
+    // domain hash.
+    let db_version: i64 = conn
+        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let v11 = match keyring_password(&profile.keyring_app) {
+        Ok(password) => Some(v11_key(&password)),
+        Err(e) => {
+            tracing::debug!("no keyring password, v11 cookies will be skipped: {e}");
+            None
+        }
+    };
+
     let mut stmt = conn.prepare(
         "SELECT host_key, path, is_secure, name, value, encrypted_value, expires_utc
          FROM cookies",
     )?;
 
     let mut out = Vec::new();
+    let mut failed = 0usize;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let plain_value: String = row.get(4)?;
         let encrypted: Vec<u8> = row.get(5)?;
+        let domain: String = row.get(0)?;
         let value = if plain_value.is_empty() && !encrypted.is_empty() {
-            match decrypt_value(&encrypted, Some(&v10), v11.as_ref()) {
+            match decrypt_value(&encrypted, &v10, v11.as_ref(), &domain, db_version) {
                 Ok(v) => String::from_utf8_lossy(&v).to_string(),
-                Err(_) => continue,
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!("could not decrypt a cookie for {domain}: {e}");
+                    continue;
+                }
             }
         } else {
             plain_value
@@ -237,7 +243,7 @@ pub fn chromium_cookies(browser: &str) -> Result<Vec<BrowserCookie>> {
 
         let expires_raw: i64 = row.get(6)?;
         out.push(BrowserCookie {
-            domain: row.get(0)?,
+            domain,
             path: row.get(1)?,
             secure: row.get::<_, i64>(2)? != 0,
             name: row.get(3)?,
@@ -247,6 +253,15 @@ pub fn chromium_cookies(browser: &str) -> Result<Vec<BrowserCookie>> {
     }
 
     let _ = std::fs::remove_file(&tmp);
+
+    if out.is_empty() && failed > 0 {
+        return Err(Error::other(format!(
+            "none of the {failed} cookies could be decrypted (is the browser's keyring unlocked?)"
+        )));
+    }
+    if failed > 0 {
+        tracing::warn!("{failed} cookies could not be decrypted");
+    }
     Ok(out)
 }
 
@@ -260,14 +275,6 @@ fn chromium_timestamp(raw: i64) -> i64 {
     unix_micros / 1_000_000
 }
 
-fn read_local_state_key(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&content).ok()?;
-    doc.get("os_crypt")?
-        .get("encrypted_key")?
-        .as_str()
-        .map(str::to_string)
-}
 
 /// Firefox stores cookies in `cookies.sqlite` **unencrypted**.
 pub fn firefox_cookies() -> Result<Vec<BrowserCookie>> {
@@ -294,6 +301,7 @@ pub fn firefox_cookies() -> Result<Vec<BrowserCookie>> {
     std::fs::copy(profile.join("cookies.sqlite"), &tmp)?;
 
     let conn = Connection::open(&tmp)?;
+
     let mut stmt = conn.prepare(
         "SELECT host, path, isSecure, name, value, expiry FROM moz_cookies",
     )?;
@@ -368,7 +376,7 @@ pub fn to_netscape(cookies: &[BrowserCookie]) -> String {
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             c.domain,
-            if c.secure { "TRUE" } else { "FALSE" },
+            if c.domain.starts_with('.') { "TRUE" } else { "FALSE" },
             c.path,
             if c.secure { "TRUE" } else { "FALSE" },
             c.expires,
@@ -405,28 +413,56 @@ mod tests {
         assert!(text.contains(".youtube.com\tTRUE\t/\tTRUE\t1700000000\tSID\tabc"));
     }
 
-    #[test]
-    fn v10_round_trip() {
+    /// Encrypt a value the way Chromium does: PKCS#7 padded AES-CBC with the
+    /// "v10" marker in front of the ciphertext.
+    fn encrypt_v10(value: &[u8]) -> Vec<u8> {
         use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
         type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
-        let password = b"hunter2";
-        let key = v10_key(password);
-        let plaintext = b"cookie-value-1234";
-
-        // Chromium encrypts "v10" + value with PKCS#7 padding.
-        let mut buf = vec![0u8; 32];
-        buf[..3].copy_from_slice(b"v10");
-        buf[3..3 + plaintext.len()].copy_from_slice(plaintext);
-
+        let key = v10_key();
+        let len = value.len();
+        // Room for the padding block.
+        let mut buf = value.to_vec();
+        buf.resize(len + 16, 0);
         let enc = Aes128CbcEnc::new_from_slices(&key, IV).unwrap();
-        let len = 3 + plaintext.len();
         let cipher = enc.encrypt_padded_mut::<Pkcs7>(&mut buf, len).unwrap();
 
-        let mut with_prefix = b"v10".to_vec();
-        with_prefix.extend_from_slice(cipher);
+        let mut out = b"v10".to_vec();
+        out.extend_from_slice(cipher);
+        out
+    }
 
-        let out = decrypt_value(&with_prefix, Some(&key), None).unwrap();
+    #[test]
+    fn v10_round_trip() {
+        let plaintext = b"cookie-value-1234";
+        let encrypted = encrypt_v10(plaintext);
+
+        // The value itself: nothing is stripped.
+        let out = decrypt_value(&encrypted, &v10_key(), None, ".youtube.com", 0).unwrap();
         assert_eq!(out, plaintext);
+    }
+
+    #[test]
+    fn the_domain_hash_is_stripped() {
+        use sha2::Digest;
+
+        let value = b"cookie-value-1234";
+        let host = ".youtube.com";
+        let mut plaintext = sha2::Sha256::digest(host.as_bytes()).to_vec();
+        plaintext.extend_from_slice(value);
+
+        let encrypted = encrypt_v10(&plaintext);
+        // Version 24 and later: the hash comes first.
+        let out = decrypt_value(&encrypted, &v10_key(), None, host, 24).unwrap();
+        assert_eq!(out, value);
+    }
+
+    #[test]
+    fn short_values_do_not_panic() {
+        for value in [&b"a"[..], b"ab"] {
+            let encrypted = encrypt_v10(value);
+            let out = decrypt_value(&encrypted, &v10_key(), None, ".x", 24).unwrap();
+            assert_eq!(out, value);
+        }
     }
 }

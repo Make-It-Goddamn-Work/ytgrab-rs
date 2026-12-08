@@ -44,6 +44,7 @@ hmac = "0.12"
 sha1 = "0.10"
 base64 = "0.22"
 rquickjs = "0.14"
+sha2 = "0.11.3"
 
 [dev-dependencies]
 pretty_assertions = "1"

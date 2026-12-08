@@ -320,6 +320,70 @@ comments at all, that is reported instead of an empty file being written.
 `%(duration)s` is in seconds and `%(duration_string)s` is formatted, to
 match yt-dlp.
 
+## The bug hunt (four subagents, one per area)
+
+Real defects found and fixed:
+
+**download.rs**
+* Segmented resume reused `.segN` files from another layout (a different
+  `--fragments` count) and silently produced a corrupt file. A layout file
+  (`.part.layout` with the fragment count and the size) now invalidates them.
+* A failed segment returned while its siblings were still writing, and the
+  lock was released under them. The segments now run in a `JoinSet`, which
+  is aborted and drained before returning.
+* The size check ran *after* the rename, so a bad file could replace a good
+  one. It runs before, on the `.part` file.
+* `416` was treated as success; it is an error now.
+* A `206` with an empty body looped forever; a zero-progress guard stops it.
+* An oversized `.part` was accepted as complete; it is discarded now.
+* The segmented path neither shrank the chunk on 403 nor rejected a `200` for
+  a non-zero range.
+
+**pure logic**
+* `youtube.com/channel` (no name) panicked with an index out of bounds.
+* `-f 137[height<=720]` silently dropped the filter.
+* `-f 5` (no such id, no such height) quietly returned the best stream.
+* `-f 140` was treated as a video, so `-f 137+140` lost the audio.
+* `--dateafter now-<huge>days` panicked inside chrono.
+* `%(height)s` printed the whole resolution.
+* `/embed/videoseries?list=` was read as a video.
+* `%%` was not an escape, and malformed width specs leaked.
+* `sanitize_path` collapsed UNC paths and rewrote `.`.
+* `--playlist-items` was off by one (item 1 was the second video).
+* Repeated playlist items were not de-duplicated.
+
+**runner / CLI**
+* The stale-part cleanup deleted other videos' files, because it matched on
+  a stem prefix. It now only matches `<stem>.f<digits>.<ext>(.part|.segN)`.
+* `--no-mux` ran `--exec` on a file that was never created.
+* `--keep-files` still deleted the video stream.
+* `-x` bypassed the archive, `--no-overwrites`, `--exec`, the sidecars and
+  `--keep-files`.
+* `--max-downloads` reset per playlist.
+* `--proxy` was not applied to the TV client.
+* Shorts and live tabs downloaded the regular uploads (the `UUSH`/`UULV`
+  playlist prefixes are used now).
+* `--config` values containing `=` were split in the wrong place.
+* `--socket-timeout` was never used, `--force-overwrites` never read.
+* `--break-on-existing` did nothing without `--no-overwrites`.
+* `--exec` did not accept yt-dlp's `{}` placeholder.
+
+**cookies**
+* Chromium's `v10` key uses the fixed password `peanuts` and `v11` the
+  keyring one; the code had it the other way round, so every real cookie was
+  dropped.
+* The decrypted value had three bytes chopped off (the `v10` prefix is on the
+  ciphertext, not the plaintext), and a short value panicked.
+* Database version 24 and later prefix the value with a SHA-256 of the
+  domain, which is now stripped.
+* Decryption failures were silently ignored; if nothing decrypts, that is an
+  error now.
+
+Known, unresolved: the v11 path needs the browser's keyring entry, which is
+not reachable from a non-GUI shell (verified: `secret-tool` returns nothing
+here), so `--cookies-from-browser` cannot be tested end to end on this
+machine.
+
 ## Bugs found and fixed during the build
 
 - Template renderer emitted the conversion character (`%(title)s` -> `title` + `s`).

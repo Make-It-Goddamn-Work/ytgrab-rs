@@ -63,24 +63,33 @@ pub fn parse(content: &str) -> Vec<OsString> {
             format!("--{line}")
         };
 
-        // Split "key = value" into "--key" "value".
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            out.push(OsString::from(key));
+        // "--key value" or "--key=value". The value may itself contain an
+        // equals sign (a template like "%(id)s=%(title)s"), so only the
+        // option token is split.
+        let (token, rest) = match line.split_once(char::is_whitespace) {
+            Some((token, rest)) => (token.to_string(), rest.trim().to_string()),
+            None => (line.clone(), String::new()),
+        };
+
+        let (key, mut value) = match token.split_once('=') {
+            Some((key, inline)) => (
+                key.to_string(),
+                if rest.is_empty() {
+                    inline.to_string()
+                } else {
+                    format!("{inline} {rest}")
+                },
+            ),
+            None => (token, rest),
+        };
+
+        value = value.trim_matches('"').trim_matches('\'').to_string();
+        if key.is_empty() {
+            continue;
+        }
+        out.push(OsString::from(key));
+        if !value.is_empty() {
             out.push(OsString::from(value));
-        } else {
-            // "--key value" on one line.
-            let mut parts = line.splitn(2, char::is_whitespace);
-            if let Some(key) = parts.next() {
-                out.push(OsString::from(key.trim()));
-                if let Some(value) = parts.next() {
-                    let value = value.trim().trim_matches('"').trim_matches('\'');
-                    if !value.is_empty() {
-                        out.push(OsString::from(value));
-                    }
-                }
-            }
         }
     }
     out
@@ -106,6 +115,18 @@ mod tests {
     #[test]
     fn accepts_equals_syntax() {
         assert_eq!(text(&parse("--format=best")), vec!["--format", "best"]);
+    }
+
+    #[test]
+    fn a_value_may_contain_an_equals_sign() {
+        assert_eq!(
+            text(&parse("--print %(id)s=%(title)s")),
+            vec!["--print", "%(id)s=%(title)s"]
+        );
+        assert_eq!(
+            text(&parse("--output a=b.%(ext)s")),
+            vec!["--output", "a=b.%(ext)s"]
+        );
     }
 
     #[test]

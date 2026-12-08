@@ -59,15 +59,18 @@ pub fn parse(spec: &str) -> Option<i64> {
 
     let mut date = base_date;
     if let Some(count) = offset {
-        // The unit is whatever follows the number.
+        // The unit is whatever follows the number. All the arithmetic is
+        // checked: a huge offset must be rejected, not panic.
         let unit = tail_unit(&spec);
-        date = match unit {
-            "day" | "days" => date - Duration::days(count),
-            "week" | "weeks" => date - Duration::weeks(count),
-            "month" | "months" => date - Duration::days(count * 30),
-            "year" | "years" => date - Duration::days(count * 365),
+        let days = match unit {
+            "day" | "days" => count,
+            "week" | "weeks" => count.checked_mul(7)?,
+            "month" | "months" => count.checked_mul(30)?,
+            "year" | "years" => count.checked_mul(365)?,
             _ => return None,
         };
+        let days = u64::try_from(days).ok()?;
+        date = date.checked_sub_days(chrono::Days::new(days))?;
     }
 
     Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
@@ -149,6 +152,12 @@ mod tests {
         assert!(parse("").is_none());
         assert!(parse("notadate").is_none());
         assert!(parse("2024").is_none());
+    }
+
+    #[test]
+    fn huge_offsets_are_rejected_instead_of_panicking() {
+        assert!(parse("now-9223372036854775807days").is_none());
+        assert!(parse("now-9223372036854775807months").is_none());
     }
 
     #[test]

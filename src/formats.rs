@@ -119,7 +119,7 @@ fn parse_part(raw: &str) -> Result<Part> {
         return Ok(Part {
             kind: Kind::Video,
             worst: false,
-            filters: Vec::new(),
+            filters,
             itag: Some(num),
             height_cap: Some(num),
         });
@@ -128,7 +128,7 @@ fn parse_part(raw: &str) -> Result<Part> {
         return Ok(Part {
             kind: Kind::Video,
             worst: false,
-            filters: Vec::new(),
+            filters,
             itag: Some(num),
             height_cap: Some(num),
         });
@@ -400,6 +400,19 @@ pub fn select_excluding_with(
                 }
             }
             Kind::Video => {
+                // A bare format id is routed by what the format actually is:
+                // `-f 140` is an audio stream even though it was written as a
+                // video selector.
+                if let Some(itag) = part.itag {
+                    if let Some(f) = formats.iter().find(|f| f.itag == itag) {
+                        if f.is_audio_only() {
+                            audios.push(f.clone());
+                        } else {
+                            videos.push(f.clone());
+                        }
+                        continue;
+                    }
+                }
                 // An explicit video selector means video only.
                 videos.push(pick_video(formats, part, prefer_servable)?);
             }
@@ -486,6 +499,9 @@ fn pick_video(formats: &[Format], part: &Part, prefer_servable: bool) -> Result<
         {
             return pick_video(formats, &height_part, prefer_servable);
         }
+        // Neither a format id nor a height that exists: do not quietly
+        // hand back the best stream instead.
+        return Err(Error::NoFormat(format!("format id {itag}")));
     }
 
     let mut candidates: Vec<&Format> = formats

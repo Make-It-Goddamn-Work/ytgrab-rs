@@ -25,6 +25,8 @@ use crate::url::{self, Target};
 /// downloaded and run through the embedded JavaScript engine.
 struct TvSource {
     jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+    /// The proxy, if one was given.
+    proxy: Option<String>,
     watch: Option<crate::innertube::web::WatchPage>,
     player_js: Option<String>,
     /// The player script, reduced to the part that solves challenges. It is
@@ -38,9 +40,14 @@ struct TvSource {
 }
 
 impl TvSource {
-    fn new(jar: Option<std::sync::Arc<reqwest::cookie::Jar>>, no_cache: bool) -> Self {
+    fn new(
+        jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+        no_cache: bool,
+        proxy: Option<String>,
+    ) -> Self {
         Self {
             jar,
+            proxy,
             watch: None,
             player_js: None,
             preprocessed: None,
@@ -55,11 +62,16 @@ impl TvSource {
 
     /// The formats the TV client offers, with their challenges solved.
     async fn formats(&mut self, video_id: &str) -> Result<(PlayerResponse, Vec<Format>)> {
-        let http = reqwest::Client::builder()
-            .user_agent(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-            )
-            .build()?;
+        let mut builder = reqwest::Client::builder().user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+        );
+        if let Some(proxy) = &self.proxy {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy)
+                    .map_err(|e| Error::other(format!("bad proxy `{proxy}`: {e}")))?,
+            );
+        }
+        let http = builder.build()?;
 
         // The session data (visitor id, player script, preprocessed player)
         // is the same for every video, so it is cached on disk and the next
@@ -87,6 +99,7 @@ impl TvSource {
         let watch = self.watch.as_ref().expect("just fetched");
 
         let mut ctx = ClientContext::tv_samsung();
+        ctx.proxy = self.proxy.clone();
         ctx.visitor_data = Some(watch.visitor_data.clone());
         ctx.signature_timestamp = Some(watch.signature_timestamp);
         let it = InnerTube::with_cookie_jar(ctx, self.jar.clone())?;
@@ -206,7 +219,12 @@ pub async fn run(cli: Cli) -> Result<()> {
         None => None,
     };
 
-    let mut dl = Downloader::build(it.user_agent(), jar.clone(), cli.proxy.clone())?;
+    let timeout = if cli.socket_timeout > 0.0 {
+        Some(std::time::Duration::from_secs_f64(cli.socket_timeout))
+    } else {
+        None
+    };
+    let mut dl = Downloader::build_with(it.user_agent(), jar.clone(), cli.proxy.clone(), timeout)?;
     dl.retries = cli.retries;
     dl.fragments = cli.fragments.max(1);
     dl.no_part = cli.no_part;
@@ -230,7 +248,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         &cli,
                         &id,
                         &PlaylistContext::default(),
-                        &mut TvSource::new(jar.clone(), cli.no_cache_dir),
+                        &mut TvSource::new(jar.clone(), cli.no_cache_dir, cli.proxy.clone()),
                         archive.as_ref(),
                     )
                     .await?;
@@ -343,7 +361,7 @@ async fn download_channel(
             Ok(())
         }
         ChannelTab::Videos | ChannelTab::Shorts | ChannelTab::Streams => {
-            let items = browse::channel_videos(it, &channel.id).await?;
+            let items = browse::channel_videos(it, &channel.id, tab).await?;
             if items.is_empty() {
                 return Err(Error::other("this channel has no videos"));
             }
@@ -363,7 +381,7 @@ async fn download_items(
     jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
 ) -> Result<()> {
     let mut failures = 0;
-    let mut tv = TvSource::new(jar, cli.no_cache_dir);
+    let mut tv = TvSource::new(jar, cli.no_cache_dir, cli.proxy.clone());
 
     // Which items of the playlist to take.
     let picked = crate::playlist::select(
@@ -401,6 +419,18 @@ async fn download_items(
             }
         }
         processed += 1;
+
+        // An archived video counts as "existing" for --break-on-existing.
+        if cli.break_on_existing {
+            if let Some(a) = archive {
+                if a.contains(&item.video_id) {
+                    if !cli.quiet {
+                        eprintln!("Breaking out: the video is in the archive");
+                    }
+                    break;
+                }
+            }
+        }
 
         match download_video(
             it,
@@ -555,8 +585,9 @@ async fn download_video(
         let printed = print_fields(cli, &details, video_id, pctx);
         let _ = printed;
 
-        // Printing implies "do not download", like yt-dlp.
-        if printed {
+        // Printing implies "do not download", like yt-dlp, unless the user
+        // explicitly asked for the sidecar files of a skipped download.
+        if printed && !cli.skip_download {
             return Ok(DownloadOutcome::Skipped);
         }
 
@@ -600,7 +631,13 @@ async fn download_video(
                 &TemplateVars {
                     title: details.title.clone(),
                     id: video_id.to_string(),
-                    ext: "mp4".to_string(),
+                    // The extension of the stream that was picked, so the
+                    // sidecars land next to where the media would.
+                    ext: selection
+                        .videos
+                        .first()
+                        .map(|f| f.ext())
+                        .unwrap_or_else(|| "mp4".to_string()),
                     uploader: details.author.clone().unwrap_or_default(),
                     duration_secs: details.duration_secs(),
                     resolution: String::new(),
@@ -641,7 +678,47 @@ async fn download_video(
                 Some(a) => a.clone(),
                 None => formats::best_audio_only(&formats, cli.prefer_opus)?,
             };
-            return extract_audio_only(dl, cli, &details, &audio, pctx, video_id).await;
+            let out_path = extract_audio_only(dl, cli, &details, &audio, pctx, video_id).await?;
+
+            // The same follow-up work as a normal download.
+            if let Some(archive) = archive {
+                archive.record(video_id, &details.title)?;
+            }
+            if let Some(command) = &cli.exec {
+                let mut vars = TemplateVars {
+                    title: details.title.clone(),
+                    id: video_id.to_string(),
+                    ext: cli.audio_format.clone(),
+                    uploader: details.author.clone().unwrap_or_default(),
+                    duration_secs: details.duration_secs(),
+                    resolution: String::new(),
+                    format_id: audio.itag.to_string(),
+                    playlist_index: pctx.index,
+                    playlist_title: pctx.title.clone(),
+                    playlist_id: pctx.id.clone(),
+                    filepath: out_path.to_string_lossy().to_string(),
+                    filename: out_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    epoch: chrono::Utc::now().timestamp() as u64,
+                };
+                vars.filepath = out_path.to_string_lossy().to_string();
+                crate::exec::run(command, &vars, &out_path).await?;
+            }
+            let parent = out_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stem = out_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "audio".into());
+            write_sidecars(
+                it, dl, cli, &player, &details, &selection, &parent, &stem, video_id,
+            )
+            .await?;
+            return Ok(DownloadOutcome::Downloaded);
         }
 
         match download_streams(it, dl, cli, &player, &details, &selection, pctx, video_id).await {
@@ -689,7 +766,7 @@ async fn extract_audio_only(
     audio: &Format,
     pctx: &PlaylistContext,
     video_id: &str,
-) -> Result<DownloadOutcome> {
+) -> Result<PathBuf> {
     let vars = TemplateVars {
         title: details.title.clone(),
         id: video_id.to_string(),
@@ -706,11 +783,21 @@ async fn extract_audio_only(
         filename: String::new(),
     };
 
-    let out_path = PathBuf::from(output::sanitize_path(&output::render(&cli.output, &vars)));
+    let out_path = apply_name_rules(
+        PathBuf::from(output::sanitize_path(&output::render(&cli.output, &vars))),
+        cli,
+    );
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
+    }
+    // Leave existing files alone unless the user says otherwise.
+    if cli.no_overwrites && !cli.force_overwrites && out_path.exists() {
+        if !cli.quiet {
+            eprintln!("Skipping {}: the file already exists", out_path.display());
+        }
+        return Ok(out_path);
     }
     let stem = out_path
         .file_stem()
@@ -754,13 +841,15 @@ async fn extract_audio_only(
             other => other,
         };
         mux::extract_audio(&tmp, &out_path, codec, Some("192k")).await?;
-        let _ = std::fs::remove_file(&tmp);
+        if !cli.keep_files {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     if !cli.quiet {
         eprintln!("Saved {}", out_path.display());
     }
-    Ok(DownloadOutcome::Downloaded)
+    Ok(out_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -837,7 +926,8 @@ async fn download_streams(
     }
 
     // Leave existing files alone unless the user says otherwise.
-    if cli.no_overwrites && out_path.exists() {
+    let no_overwrites = cli.no_overwrites && !cli.force_overwrites;
+    if no_overwrites && out_path.exists() {
         if !cli.quiet {
             eprintln!("Skipping {}: the file already exists", out_path.display());
         }
@@ -939,8 +1029,8 @@ async fn download_streams(
             }
         } else {
             mux::merge(&video_tmp, audio_path, &out_path, &meta).await?;
-            let _ = std::fs::remove_file(&video_tmp);
             if !cli.keep_files {
+                let _ = std::fs::remove_file(&video_tmp);
                 let _ = std::fs::remove_file(audio_path);
             }
             if !cli.quiet {
@@ -956,13 +1046,26 @@ async fn download_streams(
 
     // ---- the commands ----------------------------------------------------
     if let Some(command) = &cli.exec {
-        let mut vars = vars.clone();
-        vars.filepath = out_path.to_string_lossy().to_string();
-        vars.filename = out_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        crate::exec::run(command, &vars, &out_path).await?;
+        // With --no-mux there is no single output file: run the command for
+        // each stream that was actually written.
+        let targets: Vec<PathBuf> = if cli.no_mux {
+            let mut v = vec![video_tmp.clone()];
+            if let Some(a) = &audio_tmp {
+                v.push(a.clone());
+            }
+            v
+        } else {
+            vec![out_path.clone()]
+        };
+        for target in targets {
+            let mut vars = vars.clone();
+            vars.filepath = target.to_string_lossy().to_string();
+            vars.filename = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            crate::exec::run(command, &vars, &target).await?;
+        }
     }
 
     write_sidecars(it, dl, cli, player, details, selection, &parent, &stem, video_id).await?;
@@ -1313,10 +1416,32 @@ fn remove_stale_parts(details: &VideoDetails, pctx: &PlaylistContext, cli: &Cli)
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&stem) && (name.contains(".f") || name.ends_with(".part")) {
+        // Only unfinished files of this very video: "<stem>.f<digits>.<ext>"
+        // followed by ".part", ".segN" or nothing more. Matching on a bare
+        // prefix would delete other videos whose titles start the same way,
+        // or files that happen to contain ".f".
+        if is_partial_of(&name, &stem) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Is this one of the temporary files of the video called `stem`?
+fn is_partial_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(".f") else {
+        return false;
+    };
+    // The format id: digits.
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let rest = &rest[digits..];
+    // Then the extension and the "still downloading" markers.
+    rest.starts_with('.') && (rest.contains(".part") || rest.contains(".seg"))
 }
 
 /// How many byte-ranges to fetch in parallel for a stream of this size.
@@ -1462,12 +1587,17 @@ async fn write_sidecars(
     stem: &str,
     video_id: &str,
 ) -> Result<()> {
+    // The sidecar files follow the same overwrite rules as the media.
+    let no_overwrites = cli.no_overwrites && !cli.force_overwrites;
+
     if cli.write_description {
         let path = parent.join(format!("{stem}.description"));
-        let description = details.short_description.clone().unwrap_or_default();
-        std::fs::write(&path, description)?;
-        if !cli.quiet {
-            eprintln!("Saved {}", path.display());
+        if !(no_overwrites && path.exists()) {
+            let description = details.short_description.clone().unwrap_or_default();
+            std::fs::write(&path, description)?;
+            if !cli.quiet {
+                eprintln!("Saved {}", path.display());
+            }
         }
     }
 
@@ -1495,9 +1625,11 @@ async fn write_sidecars(
 
     if cli.write_info_json {
         let path = parent.join(format!("{stem}.info.json"));
-        std::fs::write(&path, build_info_json(player, selection, video_id))?;
-        if !cli.quiet {
-            eprintln!("Saved {}", path.display());
+        if !(no_overwrites && path.exists()) {
+            std::fs::write(&path, build_info_json(player, selection, video_id))?;
+            if !cli.quiet {
+                eprintln!("Saved {}", path.display());
+            }
         }
     }
 
@@ -1507,9 +1639,11 @@ async fn write_sidecars(
                 let bytes = dl.get_bytes(&best.url).await?;
                 let ext = if best.url.contains("webp") { "webp" } else { "jpg" };
                 let path = parent.join(format!("{stem}.{ext}"));
-                std::fs::write(&path, bytes)?;
-                if !cli.quiet {
-                    eprintln!("Saved {}", path.display());
+                if !(no_overwrites && path.exists()) {
+                    std::fs::write(&path, bytes)?;
+                    if !cli.quiet {
+                        eprintln!("Saved {}", path.display());
+                    }
                 }
             }
             None => {

@@ -12,6 +12,8 @@ const WINDOWS_RESERVED: &[char] = &[
 
 /// Cut the name to `limit` characters (the extension is not counted).
 pub fn trim(name: &str, limit: usize) -> String {
+    // A limit of zero would leave a hidden file like ".mp4".
+    let limit = limit.max(1);
     if name.chars().count() <= limit {
         return name.to_string();
     }
@@ -22,7 +24,8 @@ pub fn trim(name: &str, limit: usize) -> String {
 pub fn restrict_to_ascii(name: &str) -> String {
     name.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+            // yt-dlp also avoids spaces under --restrict-filenames.
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
             } else {
                 '_'
@@ -79,7 +82,7 @@ mod tests {
 
     #[test]
     fn keeps_ascii_only() {
-        assert_eq!(restrict_to_ascii("München straße"), "M_nchen stra_e");
+        assert_eq!(restrict_to_ascii("München straße"), "M_nchen_stra_e");
         assert_eq!(restrict_to_ascii("ok-name_1.mp4"), "ok-name_1.mp4");
     }
 
@@ -91,5 +94,7 @@ mod tests {
     #[test]
     fn combines_the_rules() {
         assert_eq!(apply("München: 2024.mp4", Some(4), true, true), "M_nc.mp4");
+        // A limit of zero must not produce a hidden file.
+        assert!(!apply("name.mp4", Some(0), false, false).starts_with('.'));
     }
 }

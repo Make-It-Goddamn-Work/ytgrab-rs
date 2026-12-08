@@ -25,7 +25,8 @@ pub fn select(
     }
 
     let mut indices: Vec<usize> = match items {
-        Some(spec) => parse_items(spec, len),
+        // parse_items speaks 1-based item numbers, the caller wants indices.
+        Some(spec) => parse_items(spec, len).into_iter().map(|i| i - 1).collect(),
         None => {
             let first = start.unwrap_or(1).max(1);
             let last = end.unwrap_or(len).min(len);
@@ -84,7 +85,8 @@ pub fn parse_items(spec: &str, len: usize) -> Vec<usize> {
     }
 
     out.retain(|i| *i > 0 && *i <= len);
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|i| seen.insert(*i));
     out
 }
 
@@ -101,7 +103,9 @@ fn resolve(text: &str, len: usize, default: usize) -> usize {
         Ok(value) if value < 0 => {
             let from_end = len as i64 + value + 1;
             if from_end < 1 {
-                1
+                // Out of range: ranges clamp to the first item (0 is
+                // dropped), single items are ignored.
+                0
             } else {
                 from_end as usize
             }
@@ -131,6 +135,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn items_are_one_based() {
+        // Item 1 is the first item, not the second.
+        assert_eq!(select(10, None, None, Some("1"), false, false), vec![0]);
+        assert_eq!(select(10, None, None, Some("2:3"), false, false), vec![1, 2]);
+        assert_eq!(select(10, None, None, Some("-1"), false, false), vec![9]);
+    }
+
+    #[test]
     fn selects_a_range() {
         assert_eq!(select(10, Some(2), Some(4), None, false, false), vec![1, 2, 3]);
         assert_eq!(select(10, None, None, None, false, false).len(), 10);
@@ -157,6 +169,14 @@ mod tests {
     #[test]
     fn ignores_out_of_range_items() {
         assert_eq!(parse_items("1,99", 5), vec![1]);
+        assert_eq!(parse_items("-10", 5), Vec::<usize>::new());
+        // A range is clamped instead.
+        assert_eq!(parse_items("-10:", 5), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn removes_repeated_items() {
+        assert_eq!(parse_items("1,2,1", 5), vec![1, 2]);
     }
 
     #[test]

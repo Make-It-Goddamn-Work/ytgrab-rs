@@ -41,7 +41,7 @@ impl TemplateVars {
         );
         m.insert("resolution".into(), self.resolution.clone());
         m.insert("format_id".into(), self.format_id.clone());
-        m.insert("height".into(), self.resolution.trim_end_matches('p').to_string());
+        m.insert("height".into(), height_of(&self.resolution));
         m.insert(
             "playlist_index".into(),
             self.playlist_index.map(|i| i.to_string()).unwrap_or_default(),
@@ -52,6 +52,15 @@ impl TemplateVars {
         m.insert("filename".into(), self.filename.clone());
         m.insert("epoch".into(), self.epoch.to_string());
         m
+    }
+}
+
+/// The height out of a resolution such as `1920x1080` or `1080p`.
+fn height_of(resolution: &str) -> String {
+    if let Some((_, height)) = resolution.split_once('x') {
+        height.to_string()
+    } else {
+        resolution.trim_end_matches('p').to_string()
     }
 }
 
@@ -75,6 +84,12 @@ pub fn render(template: &str, vars: &TemplateVars) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
+        // "%%" is a literal percent sign.
+        if bytes[i] == '%' && i + 1 < bytes.len() && bytes[i + 1] == '%' {
+            out.push('%');
+            i += 2;
+            continue;
+        }
         if bytes[i] == '%' && i + 1 < bytes.len() && bytes[i + 1] == '(' {
             // find the closing ')'
             if let Some(close) = bytes[i + 2..].iter().position(|c| *c == ')') {
@@ -82,31 +97,31 @@ pub fn render(template: &str, vars: &TemplateVars) -> String {
                 let key: String = bytes[i + 2..close].iter().collect();
                 let value = map.get(&key).cloned().unwrap_or_default();
                 // optional format spec, e.g. %(height)06d
+                // An optional width, then the conversion character.
                 let mut j = close + 1;
-                let mut spec = String::new();
-                if j < bytes.len() && bytes[j] == '0' {
-                    spec.push(bytes[j]);
+                let mut width_digits = String::new();
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    width_digits.push(bytes[j]);
                     j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        spec.push(bytes[j]);
-                        j += 1;
-                    }
                 }
-                // The conversion character (s, d, ...) always follows.
-                if j < bytes.len() {
-                    let conv = bytes[j];
-                    j += 1;
-                    if conv == 'd' {
-                        let width: usize = spec.trim_start_matches('0').parse().unwrap_or(0);
+                match bytes.get(j).copied() {
+                    Some('d') => {
+                        j += 1;
+                        let width: usize = width_digits.parse().unwrap_or(0);
                         match value.parse::<i64>() {
                             Ok(n) => out.push_str(&format!("{n:0width$}")),
                             Err(_) => out.push_str(&value),
                         }
-                    } else {
+                    }
+                    Some('s') => {
+                        j += 1;
                         out.push_str(&value);
                     }
-                } else {
-                    out.push_str(&value);
+                    _ => {
+                        // No conversion character: the digits are literal.
+                        j = close + 1;
+                        out.push_str(&value);
+                    }
                 }
                 i = j;
                 continue;
@@ -142,18 +157,24 @@ pub fn sanitize(input: &str) -> String {
 /// An absolute path stays absolute: a leading `/` must not be dropped, or
 /// `/tmp/out.mp4` would end up in `./tmp/out.mp4`.
 pub fn sanitize_path(path: &str) -> String {
-    let absolute = path.starts_with('/');
+    // One leading slash is an absolute path, two are a UNC share.
+    let leading = path.chars().take_while(|c| *c == '/').count();
     let parts: Vec<String> = path
         .split('/')
         .filter(|p| !p.is_empty())
-        .map(sanitize)
+        .map(|p| match p {
+            "." => ".".to_string(),
+            // A template must never climb out of its directory.
+            ".." => "_".to_string(),
+            other => sanitize(other),
+        })
         .collect();
-    let joined = parts.join("/");
-    if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    let prefix = match leading {
+        0 => "",
+        1 => "/",
+        _ => "//",
+    };
+    format!("{prefix}{}", parts.join("/"))
 }
 
 /// Parse a human readable size such as `50M`, `1.5G` or `700` into bytes.
@@ -224,7 +245,10 @@ mod tests {
         assert_eq!(sanitize_path("out.mp4"), "out.mp4");
         assert_eq!(sanitize_path("a/b/out.mp4"), "a/b/out.mp4");
         // ".." is neutralised, it cannot escape the current directory.
-        assert_eq!(sanitize_path("../etc/passwd"), "video/etc/passwd");
+        assert_eq!(sanitize_path("../etc/passwd"), "_/etc/passwd");
+        // But a single dot and a UNC share keep their meaning.
+        assert_eq!(sanitize_path("./x.mp4"), "./x.mp4");
+        assert_eq!(sanitize_path("//server/share/x.mp4"), "//server/share/x.mp4");
     }
 
     #[test]

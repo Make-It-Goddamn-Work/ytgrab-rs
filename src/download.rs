@@ -7,7 +7,7 @@
 //!     YouTube throttles a single connection.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -50,6 +50,8 @@ pub struct Downloader {
     pub proxy: Option<String>,
     /// Write straight to the final file instead of a .part file.
     pub no_part: bool,
+    /// How long a request may take.
+    pub timeout: std::time::Duration,
 }
 
 impl Downloader {
@@ -71,9 +73,22 @@ impl Downloader {
         jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
         proxy: Option<String>,
     ) -> Result<Self> {
+        Self::build_with(user_agent, jar, proxy, None)
+    }
+
+    /// Build a downloader with a proxy and a request timeout.
+    pub fn build_with(
+        user_agent: &str,
+        jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+        proxy: Option<String>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .user_agent(user_agent.to_string())
             .pool_max_idle_per_host(8);
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
         if let Some(jar) = jar {
             builder = builder.cookie_provider(jar);
         }
@@ -91,6 +106,7 @@ impl Downloader {
             chunk_size: CHUNK_SIZE,
             proxy: None,
             no_part: false,
+            timeout: timeout.unwrap_or(std::time::Duration::from_secs(30)),
         })
     }
 
@@ -144,6 +160,16 @@ impl Downloader {
         }
     }
 
+    /// Where the bytes are written: a `.part` file, or the destination itself
+    /// with `--no-part`.
+    fn working_path(&self, dest: &Path) -> PathBuf {
+        if self.no_part {
+            dest.to_path_buf()
+        } else {
+            part_path(dest)
+        }
+    }
+
     async fn download_single(
         &self,
         url: &str,
@@ -152,11 +178,7 @@ impl Downloader {
         total_hint: Option<u64>,
         itag: i64,
     ) -> Result<u64> {
-        let part_path = if self.no_part {
-            dest.to_path_buf()
-        } else {
-            part_path(dest)
-        };
+        let part_path = self.working_path(dest);
         if let Some(parent) = part_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -173,9 +195,15 @@ impl Downloader {
             }
         }
 
-        // Already complete?
         if let (Some(len), Some(t)) = (existing, total) {
-            if len >= t {
+            if len > t {
+                // Longer than the stream: it cannot be a prefix of it, so it
+                // is stale garbage.
+                let _ = tokio::fs::remove_file(&part_path).await;
+                existing = Some(0);
+            } else if len == t {
+                // Already complete.
+                verify_size(&part_path, Some(t)).await?;
                 finalize(&part_path, dest).await?;
                 bar.set_position(t);
                 return Ok(0);
@@ -190,6 +218,9 @@ impl Downloader {
         // it if the server refuses. Some formats are only served in small
         // windows, and 403 means "too big", not "expired".
         let mut chunk = self.chunk();
+        // Consecutive answers that carried no data at all.
+        let mut stalled = 0u32;
+
         loop {
             let offset = existing.unwrap_or(0);
             if let Some(t) = total {
@@ -291,6 +322,21 @@ impl Downloader {
 
             existing = Some(offset + written);
 
+            if written == 0 {
+                // A successful answer with no body would otherwise loop
+                // forever asking for the same range.
+                stalled += 1;
+                if stalled > self.retries {
+                    return Err(Error::other(
+                        "the server keeps answering without any data",
+                    ));
+                }
+                tokio::time::sleep(backoff(stalled)).await;
+                continue;
+            }
+            stalled = 0;
+            attempt = 0;
+
             if let Some(t) = total {
                 if existing.unwrap_or(0) >= t {
                     break;
@@ -309,10 +355,9 @@ impl Downloader {
             }
         }
 
-        if !self.no_part {
-            finalize(&part_path, dest).await?;
-        }
-        check_size(dest, total).await?;
+        // Verify before renaming: a bad file must never replace a good one.
+        verify_size(&part_path, total).await?;
+        finalize(&part_path, dest).await?;
         Ok(existing.unwrap_or(0))
     }
 
@@ -357,34 +402,45 @@ impl Downloader {
         itag: i64,
     ) -> Result<u64> {
         let n = fragments.max(1);
-        let chunk = total.div_ceil(n as u64);
+        let span = total.div_ceil(n as u64);
         let chunk_size = self.chunk();
-        let part_path = part_path(dest);
+        let part_path = self.working_path(dest);
         if let Some(parent) = part_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        // The segments are keyed by index, so they are only meaningful for
+        // one layout. If the fragment count or the size changed, the old
+        // bytes are not a prefix of the new ranges and must be thrown away.
+        let layout = format!("{n} {total}");
+        let layout_path = layout_path(&part_path);
+        let cached_layout = tokio::fs::read_to_string(&layout_path).await.ok();
+        if cached_layout.as_deref() != Some(layout.as_str()) {
+            remove_segments(&part_path).await;
+            tokio::fs::write(&layout_path, &layout).await?;
+        }
+
         let downloaded = Arc::new(AtomicU64::new(0));
-        let mut handles = Vec::new();
+        let mut set = tokio::task::JoinSet::new();
 
         for i in 0..n {
-            let start = i as u64 * chunk;
+            let start = i as u64 * span;
             if start >= total {
                 break;
             }
-            let end = ((i as u64 + 1) * chunk).min(total) - 1;
-            let seg_path = seg_path(&part_path, i);
+            let end = ((i as u64 + 1) * span).min(total) - 1;
+            let seg = seg_path(&part_path, i);
             let url = url.to_string();
             let http = self.http.clone();
             let bar = bar.clone();
             let downloaded = Arc::clone(&downloaded);
             let retries = self.retries;
 
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 download_range(
                     &http,
                     &url,
-                    &seg_path,
+                    &seg,
                     start,
                     end,
                     &bar,
@@ -394,41 +450,66 @@ impl Downloader {
                     chunk_size,
                 )
                 .await
-            }));
+            });
         }
 
-        for h in handles {
-            match h.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(Error::other(format!("segment task panicked: {e}"))),
+        // Wait for every segment: a task that is still writing must not
+        // outlive this function, or the lock would be released while it runs.
+        let mut first_error: Option<Error> = None;
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                    set.abort_all();
+                }
+                Err(e) if e.is_cancelled() => {}
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(Error::other(format!("segment task panicked: {e}")));
+                    }
+                    set.abort_all();
+                }
             }
         }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
 
-        // Concatenate the segments into the final file.
-        let mut out = File::create(&part_path)?;
-        let mut seg_index = 0;
-        loop {
-            let seg = seg_path(&part_path, seg_index);
-            if !seg.exists() {
-                break;
-            }
-            let mut f = File::open(&seg)?;
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
+        // Concatenate the segments into the working file.
+        let mut written = 0u64;
+        {
+            let mut out = File::create(&part_path)?;
+            for i in 0..n {
+                let start = i as u64 * span;
+                if start >= total {
                     break;
                 }
-                out.write_all(&buf[..n])?;
+                let seg = seg_path(&part_path, i);
+                let mut f = File::open(&seg)?;
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let read = f.read(&mut buf)?;
+                    if read == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..read])?;
+                    written += read as u64;
+                }
             }
-            seg_index += 1;
+            out.flush()?;
         }
-        out.flush()?;
-        drop(out);
 
+        if written != total {
+            return Err(Error::other(format!(
+                "the segments hold {written} bytes but the stream is {total}"
+            )));
+        }
+
+        verify_size(&part_path, Some(total)).await?;
         finalize(&part_path, dest).await?;
-        check_size(dest, Some(total)).await?;
         Ok(total)
     }
 }
@@ -450,16 +531,24 @@ async fn download_range(
 
     // Resume a partially downloaded segment.
     let mut have = tokio::fs::metadata(dest).await.ok().map(|m| m.len()).unwrap_or(0);
-    if have >= expected {
+    if have > expected {
+        // Not a prefix of this range: start over.
+        let _ = tokio::fs::remove_file(dest).await;
+        have = 0;
+    }
+    if have == expected {
         downloaded.fetch_add(expected, Ordering::Relaxed);
         return Ok(());
     }
 
     let mut attempt = 0u32;
+    let mut chunk = chunk_size;
+    let mut stalled = 0u32;
+
     while have < expected {
         let from = start + have;
         // Bounded range: googlevideo answers 403 for anything longer.
-        let to = (from + chunk_size - 1).min(end);
+        let to = (from + chunk - 1).min(end);
         let resp = http
             .get(url)
             .header("Accept-Encoding", "identity")
@@ -469,8 +558,19 @@ async fn download_range(
 
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,
-            Ok(r) if r.status() == 416 => break,
+            Ok(r) if r.status() == 416 => {
+                // The server says the range does not exist, so the segment
+                // cannot be completed: reporting success would hand back a
+                // short file.
+                return Err(Error::other(format!(
+                    "the server has no bytes {from}-{to} (HTTP 416)"
+                )));
+            }
             Ok(r) if r.status() == 403 || r.status() == 410 => {
+                if r.status() == 403 && chunk > MIN_CHUNK_SIZE {
+                    chunk = (chunk / 2).max(MIN_CHUNK_SIZE);
+                    continue;
+                }
                 return Err(Error::SignedUrl {
                     status: r.status().as_u16(),
                     itag,
@@ -494,6 +594,19 @@ async fn download_range(
             }
         };
 
+        // A non-zero range has to come back as a partial response, otherwise
+        // the body starts at byte zero and the file would be corrupt.
+        if from > 0 && resp.status() != 206 {
+            attempt += 1;
+            if attempt > retries {
+                return Err(Error::other(
+                    "the server ignored the range header for a segment",
+                ));
+            }
+            tokio::time::sleep(backoff(attempt)).await;
+            continue;
+        }
+
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -513,23 +626,29 @@ async fn download_range(
             };
             file.write_all(&chunk).await?;
             written += chunk.len() as u64;
-            downloaded.fetch_add(written, Ordering::Relaxed);
+            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             bar.inc(chunk.len() as u64);
         }
         file.flush().await?;
         drop(file);
 
         have += written;
+
         if written == 0 {
-            attempt += 1;
-            if attempt > retries {
+            stalled += 1;
+            if stalled > retries {
                 return Err(Error::other("segment made no progress"));
             }
-            tokio::time::sleep(backoff(attempt)).await;
-        } else if broken {
-            attempt += 1;
-            if attempt > retries {
-                return Err(Error::other("segment kept breaking mid-transfer"));
+            tokio::time::sleep(backoff(stalled)).await;
+        } else {
+            stalled = 0;
+            attempt = 0;
+            if broken {
+                attempt += 1;
+                if attempt > retries {
+                    return Err(Error::other("segment kept breaking mid-transfer"));
+                }
+                tokio::time::sleep(backoff(attempt)).await;
             }
         }
     }
@@ -554,35 +673,50 @@ impl LockFile {
         let mut path = dest.as_os_str().to_os_string();
         path.push(".lock");
         let path = PathBuf::from(path);
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                Ok(LockFile { path })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A crashed process leaves the lock behind. If the pid that
-                // owned it is gone, take the lock over.
-                if let Some(pid) = lock_owner(&path) {
-                    if !process_alive(pid) {
-                        let _ = std::fs::remove_file(&path);
-                        return LockFile::acquire(dest);
-                    }
-                    return Err(Error::other(format!(
-                        "another download (pid {pid}) is already writing to {}",
-                        dest.display()
-                    )));
+
+        // A crashed process leaves the lock behind, so a stale lock is taken
+        // over. The retries keep the race between two processes narrow: the
+        // owner is re-read right before the file is removed.
+        for _ in 0..3 {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(LockFile { path });
                 }
-                Err(Error::other(format!(
-                    "another download is already writing to {}",
-                    dest.display()
-                )))
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match lock_owner(&path) {
+                        Some(pid) if !process_alive(pid) => {
+                            if lock_owner(&path) == Some(pid) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            continue;
+                        }
+                        Some(pid) => {
+                            return Err(Error::other(format!(
+                                "another download (pid {pid}) is already writing to {}",
+                                dest.display()
+                            )));
+                        }
+                        None => {
+                            return Err(Error::other(format!(
+                                "another download is already writing to {}",
+                                dest.display()
+                            )));
+                        }
+                    }
+                }
+                Err(e) => return Err(Error::Io(e)),
             }
-            Err(e) => Err(Error::Io(e)),
         }
+
+        Err(Error::other(format!(
+            "could not take the lock for {}",
+            dest.display()
+        )))
     }
 }
 
@@ -603,15 +737,15 @@ impl Drop for LockFile {
     }
 }
 
-/// Make sure the file on disk is as long as the server said it would be.
+/// Make sure the file on disk is exactly as long as the server said.
 ///
 /// A download that stops early looks fine until it is muxed, so it is
-/// checked here and reported instead.
-async fn check_size(dest: &Path, total: Option<u64>) -> Result<()> {
+/// checked before the file is renamed into place.
+async fn verify_size(path: &Path, total: Option<u64>) -> Result<()> {
     let Some(expected) = total.filter(|t| *t > 0) else {
         return Ok(());
     };
-    let actual = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
+    let actual = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
     if actual != expected {
         return Err(Error::other(format!(
             "the download is incomplete: {} bytes of {} ({:.1}%)",
@@ -635,18 +769,47 @@ fn seg_path(part: &Path, index: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
-async fn finalize(part: &Path, dest: &Path) -> Result<()> {
-    tokio::fs::rename(part, dest).await?;
-    // Clean up any leftover segment files.
-    let mut idx = 0;
-    loop {
-        let seg = seg_path(part, idx);
-        if !seg.exists() {
-            break;
-        }
-        let _ = tokio::fs::remove_file(&seg).await;
-        idx += 1;
+fn layout_path(part: &Path) -> PathBuf {
+    let mut s = part.as_os_str().to_os_string();
+    s.push(".layout");
+    PathBuf::from(s)
+}
+
+/// Remove every `.segN` file that belongs to this part file.
+async fn remove_segments(part: &Path) {
+    let Some(parent) = part.parent() else {
+        return;
+    };
+    let prefix = part
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if prefix.is_empty() {
+        return;
     }
+    let Ok(mut dir) = tokio::fs::read_dir(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+    .await
+    else {
+        return;
+    };
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) && name.contains(".seg") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+async fn finalize(part: &Path, dest: &Path) -> Result<()> {
+    if part != dest {
+        tokio::fs::rename(part, dest).await?;
+    }
+    remove_segments(part).await;
+    let _ = tokio::fs::remove_file(layout_path(part)).await;
     Ok(())
 }
 
@@ -657,47 +820,4 @@ pub fn progress_style() -> ProgressStyle {
     )
     .unwrap_or_else(|_| ProgressStyle::default_bar())
     .progress_chars("=> ")
-}
-
-/// Append the second half of a file, used when stitching separate files.
-pub fn concat_files(inputs: &[PathBuf], out: &Path) -> Result<()> {
-    let mut out_file = File::create(out)?;
-    for input in inputs {
-        let mut f = File::open(input)?;
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out_file.write_all(&buf[..n])?;
-        }
-    }
-    out_file.flush()?;
-    Ok(())
-}
-
-/// Copy the first `n` bytes of `src` into `dst` (used for tagging).
-pub fn copy_prefix(src: &Path, dst: &Path, n: u64) -> Result<()> {
-    let mut s = File::open(src)?;
-    let mut d = File::create(dst)?;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut remaining = n;
-    while remaining > 0 {
-        let want = std::cmp::min(remaining, buf.len() as u64) as usize;
-        let read = s.read(&mut buf[..want])?;
-        if read == 0 {
-            break;
-        }
-        d.write_all(&buf[..read])?;
-        remaining -= read as u64;
-    }
-    d.flush()?;
-    Ok(())
-}
-
-/// Seek helper used when patching files in place.
-pub fn seek_start(file: &mut File) -> Result<()> {
-    file.seek(SeekFrom::Start(0))?;
-    Ok(())
 }
