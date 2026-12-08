@@ -551,9 +551,12 @@ async fn download_video(
             crate::exec::run(command, &vars, std::path::Path::new("")).await?;
         }
 
-        // Print the requested fields, then maybe stop here.
+        // Print the requested fields.
         let printed = print_fields(cli, &details, video_id, pctx);
-        if printed || cli.skip_download {
+        let _ = printed;
+
+        // Printing implies "do not download", like yt-dlp.
+        if printed {
             return Ok(DownloadOutcome::Skipped);
         }
 
@@ -589,6 +592,48 @@ async fn download_video(
             println!("{}", build_info_json(&player, &selection, video_id));
             return Ok(DownloadOutcome::Skipped);
         }
+
+        // --skip-download skips the media, not the sidecar files.
+        if cli.skip_download {
+            let out_path = PathBuf::from(output::sanitize_path(&output::render(
+                &cli.output,
+                &TemplateVars {
+                    title: details.title.clone(),
+                    id: video_id.to_string(),
+                    ext: "mp4".to_string(),
+                    uploader: details.author.clone().unwrap_or_default(),
+                    duration_secs: details.duration_secs(),
+                    resolution: String::new(),
+                    format_id: String::new(),
+                    playlist_index: pctx.index,
+                    playlist_title: pctx.title.clone(),
+                    playlist_id: pctx.id.clone(),
+                    filepath: String::new(),
+                    filename: String::new(),
+                    epoch: chrono::Utc::now().timestamp() as u64,
+                },
+            )));
+            let parent = match out_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            if let Some(p) = out_path.parent() {
+                if !p.as_os_str().is_empty() {
+                    std::fs::create_dir_all(p)?;
+                }
+            }
+            let stem = out_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "video".into());
+
+            write_sidecars(
+                it, dl, cli, &player, &details, &selection, &parent, &stem, video_id,
+            )
+            .await?;
+            return Ok(DownloadOutcome::Skipped);
+        }
+
 
         // Extracting audio never needs the video stream at all.
         if cli.extract_audio {
@@ -920,62 +965,7 @@ async fn download_streams(
         crate::exec::run(command, &vars, &out_path).await?;
     }
 
-    // ---- sidecar files ---------------------------------------------------
-    if cli.write_description {
-        let path = parent.join(format!("{stem}.description"));
-        let description = details.short_description.clone().unwrap_or_default();
-        std::fs::write(&path, description)?;
-        if !cli.quiet {
-            eprintln!("Saved {}", path.display());
-        }
-    }
-
-    if cli.write_comments {
-        match crate::comments::fetch(it, video_id).await {
-            Ok(comments) if !comments.is_empty() => {
-                let path = parent.join(format!("{stem}.comments.json"));
-                std::fs::write(&path, crate::comments::to_json(&comments))?;
-                if !cli.quiet {
-                    eprintln!("Saved {}", path.display());
-                }
-            }
-            Ok(_) => {
-                if !cli.quiet {
-                    eprintln!("YouTube did not return the comments for this video");
-                }
-            }
-            Err(e) => {
-                if !cli.quiet {
-                    eprintln!("could not fetch the comments: {e}");
-                }
-            }
-        }
-    }
-
-    if cli.write_info_json {
-        let path = parent.join(format!("{stem}.info.json"));
-        std::fs::write(&path, build_info_json(player, selection, video_id))?;
-    }
-
-    if cli.write_thumbnail {
-        if let Some(thumbs) = &details.thumbnail {
-            if let Some(best) = thumbs.best() {
-                if let Ok(bytes) = dl.get_bytes(&best.url).await {
-                    let ext = if best.url.contains("webp") {
-                        "webp"
-                    } else {
-                        "jpg"
-                    };
-                    let path = parent.join(format!("{stem}.{ext}"));
-                    let _ = std::fs::write(&path, bytes);
-                }
-            }
-        }
-    }
-
-    if cli.write_subs || cli.write_auto_subs {
-        write_subtitles(dl, cli, player, &parent, &stem).await?;
-    }
+    write_sidecars(it, dl, cli, player, details, selection, &parent, &stem, video_id).await?;
 
     Ok(DownloadOutcome::Downloaded)
 }
@@ -1453,6 +1443,88 @@ pub fn caption_languages(player: &PlayerResponse) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Write the extra files that can accompany a video: the description,
+/// comments, info JSON, thumbnail and subtitles.
+///
+/// These are independent of the media itself, so they are also written when
+/// `--skip-download` is given (the way yt-dlp does it).
+#[allow(clippy::too_many_arguments)]
+async fn write_sidecars(
+    it: &InnerTube,
+    dl: &Downloader,
+    cli: &Cli,
+    player: &PlayerResponse,
+    details: &VideoDetails,
+    selection: &formats::Selection,
+    parent: &Path,
+    stem: &str,
+    video_id: &str,
+) -> Result<()> {
+    if cli.write_description {
+        let path = parent.join(format!("{stem}.description"));
+        let description = details.short_description.clone().unwrap_or_default();
+        std::fs::write(&path, description)?;
+        if !cli.quiet {
+            eprintln!("Saved {}", path.display());
+        }
+    }
+
+    if cli.write_comments {
+        match crate::comments::fetch(it, video_id).await {
+            Ok(comments) if !comments.is_empty() => {
+                let path = parent.join(format!("{stem}.comments.json"));
+                std::fs::write(&path, crate::comments::to_json(&comments))?;
+                if !cli.quiet {
+                    eprintln!("Saved {}", path.display());
+                }
+            }
+            Ok(_) => {
+                if !cli.quiet {
+                    eprintln!("YouTube did not return the comments for this video");
+                }
+            }
+            Err(e) => {
+                if !cli.quiet {
+                    eprintln!("could not fetch the comments: {e}");
+                }
+            }
+        }
+    }
+
+    if cli.write_info_json {
+        let path = parent.join(format!("{stem}.info.json"));
+        std::fs::write(&path, build_info_json(player, selection, video_id))?;
+        if !cli.quiet {
+            eprintln!("Saved {}", path.display());
+        }
+    }
+
+    if cli.write_thumbnail {
+        match details.thumbnail.as_ref().and_then(|t| t.best()) {
+            Some(best) => {
+                let bytes = dl.get_bytes(&best.url).await?;
+                let ext = if best.url.contains("webp") { "webp" } else { "jpg" };
+                let path = parent.join(format!("{stem}.{ext}"));
+                std::fs::write(&path, bytes)?;
+                if !cli.quiet {
+                    eprintln!("Saved {}", path.display());
+                }
+            }
+            None => {
+                if !cli.quiet {
+                    eprintln!("this video has no thumbnail");
+                }
+            }
+        }
+    }
+
+    if cli.write_subs || cli.write_auto_subs {
+        write_subtitles(dl, cli, player, parent, stem).await?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
