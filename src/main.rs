@@ -28,6 +28,14 @@ fn main() -> ExitCode {
         Some(path) => ytgrab::config::splice(args[0].clone(), args[1..].to_vec(), path),
         None => args,
     };
+    // "-t mp3" and friends expand to real options.
+    let args = match ytgrab::presets::expand(args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cli = Cli::parse_from(args);
 
     let level = if cli.verbose {

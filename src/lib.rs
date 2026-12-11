@@ -9,6 +9,7 @@ pub mod dates;
 pub mod exec;
 pub mod filenames;
 pub mod playlist;
+pub mod presets;
 pub mod cli;
 pub mod cookies;
 pub mod download;
