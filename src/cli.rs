@@ -4,16 +4,19 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(
     name = "ytgrab",
     version,
+    // Repeating an option overrides it instead of being an error, so a
+    // preset and an explicit flag can be combined.
+    args_override_self = true,
     about = "A fast YouTube downloader written in Rust",
     long_about = None
 )]
 pub struct Cli {
     /// Video URL, playlist URL, or bare video id
-    pub url: String,
+    pub url: Option<String>,
 
     /// Format selector: best, worst, bestvideo+bestaudio, 1080, bv[height<=720]+ba
     #[arg(short = 'f', long, default_value = "best")]
@@ -24,7 +27,7 @@ pub struct Cli {
     pub output: String,
 
     /// List available formats and exit
-    #[arg(long)]
+    #[arg(long, visible_short_alias = 'F')]
     pub list_formats: bool,
 
     /// Print the direct URL(s) instead of downloading
@@ -32,7 +35,7 @@ pub struct Cli {
     pub get_url: bool,
 
     /// Print the full metadata as JSON and exit
-    #[arg(long)]
+    #[arg(long, visible_short_alias = 'j')]
     pub dump_json: bool,
 
     /// Write the metadata alongside the download
@@ -68,7 +71,7 @@ pub struct Cli {
     pub audio_format: String,
 
     /// Keep the separate video/audio files after muxing
-    #[arg(long)]
+    #[arg(long, visible_short_alias = 'k')]
     pub keep_files: bool,
 
     /// Do not mux video and audio (keep separate streams)
@@ -88,7 +91,7 @@ pub struct Cli {
     pub client: String,
 
     /// Parallel byte-range segments per stream (0 = auto, 1 = sequential)
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, visible_short_alias = 'N', default_value_t = 0)]
     pub fragments: usize,
 
     /// Size of a single range request, e.g. 8M (0 = the tuned default)
@@ -96,7 +99,7 @@ pub struct Cli {
     pub chunk_size: String,
 
     /// Retry attempts per request
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, visible_short_alias = 'R', default_value_t = 5)]
     pub retries: u32,
 
     /// Download every video in a playlist
@@ -120,7 +123,7 @@ pub struct Cli {
     pub print: Option<String>,
 
     /// Do not download anything, only print
-    #[arg(long)]
+    #[arg(long, visible_short_alias = 's')]
     pub skip_download: bool,
 
     /// Print the title of every video
@@ -145,7 +148,7 @@ pub struct Cli {
     pub match_filter: Option<String>,
 
     /// Skip videos whose file already exists
-    #[arg(long)]
+    #[arg(long, visible_short_alias = 'w')]
     pub no_overwrites: bool,
 
     /// Overwrite existing files (the default)
@@ -181,7 +184,7 @@ pub struct Cli {
     pub playlist_end: Option<usize>,
 
     /// Which items of the playlist, e.g. 1:3,7,-2
-    #[arg(long, value_name = "SPEC")]
+    #[arg(long, visible_short_alias = 'I', value_name = "SPEC")]
     pub playlist_items: Option<String>,
 
     /// Download the playlist backwards
@@ -255,6 +258,30 @@ pub struct Cli {
     /// Do not use the session cache
     #[arg(long)]
     pub no_cache_dir: bool,
+
+    /// Where to save the files, like yt-dlp's -P (a directory)
+    #[arg(long, visible_short_alias = 'P', value_name = "DIR")]
+    pub paths: Option<PathBuf>,
+
+    /// Read the URLs from this file, one per line
+    #[arg(long, visible_short_alias = 'a', value_name = "FILE")]
+    pub batch_file: Option<PathBuf>,
+
+    /// The container to mux into: mp4, mkv or webm
+    #[arg(long, value_name = "FORMAT")]
+    pub merge_output_format: Option<String>,
+
+    /// Put the thumbnail into the file
+    #[arg(long)]
+    pub embed_thumbnail: bool,
+
+    /// Put the title, artist and date into the file
+    #[arg(long)]
+    pub embed_metadata: bool,
+
+    /// Put the subtitles into the file
+    #[arg(long)]
+    pub embed_subs: bool,
 
     /// Verbose logging
     #[arg(short = 'v', long)]

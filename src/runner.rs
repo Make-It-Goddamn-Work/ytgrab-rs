@@ -182,7 +182,31 @@ struct PlaylistContext {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    let target = url::parse(&cli.url)?;
+    // A URL on the command line, or a list of them in a file.
+    let urls: Vec<String> = match (&cli.url, &cli.batch_file) {
+        (_, Some(path)) => std::fs::read_to_string(path)?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect(),
+        (Some(url), None) => vec![url.clone()],
+        (None, None) => {
+            return Err(Error::other(
+                "a URL or --batch-file is required".to_string(),
+            ))
+        }
+    };
+
+    for url in urls {
+        run_one(&cli, &url).await?;
+    }
+    Ok(())
+}
+
+/// Download one URL.
+async fn run_one(cli: &Cli, url: &str) -> Result<()> {
+    let target = url::parse(url)?;
 
     let ctx = ClientContext::by_name(&cli.client)
         .ok_or_else(|| Error::other(format!("unknown client `{}`", cli.client)))?;
@@ -236,16 +260,18 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     match target {
         Target::Video { id, playlist } => {
-            let want_playlist = cli.playlist && !cli.no_playlist;
+            // Like yt-dlp: a URL that carries a playlist downloads the
+            // playlist unless --no-playlist is given.
+            let want_playlist = !cli.no_playlist && (cli.playlist || playlist.is_some());
             match (want_playlist, playlist) {
                 (true, Some(list)) => {
-                    download_playlist(&it, &dl, &cli, &list, jar.clone(), archive.as_ref()).await
+                    download_playlist(&it, &dl, cli, &list, jar.clone(), archive.as_ref()).await
                 }
                 _ => {
                     let outcome = download_video(
                         &it,
                         &dl,
-                        &cli,
+                        cli,
                         &id,
                         &PlaylistContext::default(),
                         &mut TvSource::new(jar.clone(), cli.no_cache_dir, cli.proxy.clone()),
@@ -260,10 +286,10 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Target::Playlist { id } => {
-            download_playlist(&it, &dl, &cli, &id, jar.clone(), archive.as_ref()).await
+            download_playlist(&it, &dl, cli, &id, jar.clone(), archive.as_ref()).await
         }
         Target::Channel { url, tab } => {
-            download_channel(&it, &dl, &cli, &url, tab, jar.clone(), archive.as_ref()).await
+            download_channel(&it, &dl, cli, &url, tab, jar.clone(), archive.as_ref()).await
         }
     }
 }
@@ -627,7 +653,7 @@ async fn download_video(
         // --skip-download skips the media, not the sidecar files.
         if cli.skip_download {
             let out_path = PathBuf::from(output::sanitize_path(&output::render(
-                &cli.output,
+                &output_template(cli),
                 &TemplateVars {
                     title: details.title.clone(),
                     id: video_id.to_string(),
@@ -784,7 +810,7 @@ async fn extract_audio_only(
     };
 
     let out_path = apply_name_rules(
-        PathBuf::from(output::sanitize_path(&output::render(&cli.output, &vars))),
+        PathBuf::from(output::sanitize_path(&output::render(&output_template(cli), &vars))),
         cli,
     );
     if let Some(parent) = out_path.parent() {
@@ -849,6 +875,35 @@ async fn extract_audio_only(
     if !cli.quiet {
         eprintln!("Saved {}", out_path.display());
     }
+
+    if cli.embed_thumbnail || cli.embed_metadata {
+        let meta = Meta {
+            title: details.title.clone(),
+            artist: details.author.clone(),
+            uploader: details.author.clone(),
+            webpage_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
+            duration: details.duration_secs(),
+            ..Default::default()
+        };
+        let parent = out_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = out_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let thumbnail = if cli.embed_thumbnail {
+            download_thumbnail(dl, details, &parent, &stem).await?
+        } else {
+            None
+        };
+        mux::embed(&out_path, &meta, thumbnail.as_deref(), None).await?;
+        if let Some(path) = thumbnail {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     Ok(out_path)
 }
 
@@ -878,6 +933,16 @@ async fn download_streams(
     let audio_ext = audio.map(|a| a.ext()).unwrap_or_default();
     let final_ext = if cli.extract_audio {
         cli.audio_format.clone()
+    } else if let Some(forced) = &cli.merge_output_format {
+        // The user asked for a specific container.
+        match forced.as_str() {
+            "mp4" | "mkv" | "webm" => forced.clone(),
+            other => {
+                return Err(Error::other(format!(
+                    "unsupported --merge-output-format `{other}` (mp4, mkv or webm)"
+                )))
+            }
+        }
     } else if selection.needs_mux() {
         // Keep the container aligned with the codecs for stream copy. Opus in
         // an MP4 works but many players refuse it, so fall back to mkv.
@@ -916,7 +981,7 @@ async fn download_streams(
     };
 
     let out_path = apply_name_rules(
-        PathBuf::from(output::sanitize_path(&output::render(&cli.output, &vars))),
+        PathBuf::from(output::sanitize_path(&output::render(&output_template(cli), &vars))),
         cli,
     );
     if let Some(parent) = out_path.parent() {
@@ -1070,7 +1135,51 @@ async fn download_streams(
 
     write_sidecars(it, dl, cli, player, details, selection, &parent, &stem, video_id).await?;
 
+    // ---- embedding -------------------------------------------------------
+    if out_path.exists() && (cli.embed_thumbnail || cli.embed_metadata || cli.embed_subs) {
+        let thumbnail = if cli.embed_thumbnail {
+            download_thumbnail(dl, details, &parent, &stem).await?
+        } else {
+            None
+        };
+        let subtitle = if cli.embed_subs {
+            let lang = cli.sub_lang.split(',').next().unwrap_or("en").trim();
+            let path = parent.join(format!("{stem}.{lang}.{}", cli.sub_format));
+            if path.exists() {
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        mux::embed(&out_path, &meta, thumbnail.as_deref(), subtitle.as_deref()).await?;
+        if let Some(path) = thumbnail {
+            let _ = std::fs::remove_file(path);
+        }
+        if !cli.quiet {
+            eprintln!("Embedded into {}", out_path.display());
+        }
+    }
+
     Ok(DownloadOutcome::Downloaded)
+}
+
+/// Save the thumbnail next to the output, so it can be embedded.
+async fn download_thumbnail(
+    dl: &Downloader,
+    details: &VideoDetails,
+    parent: &Path,
+    stem: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(best) = details.thumbnail.as_ref().and_then(|t| t.best()) else {
+        return Ok(None);
+    };
+    let bytes = dl.get_bytes(&best.url).await?;
+    let path = parent.join(format!("{stem}.embed-thumb.jpg"));
+    std::fs::write(&path, bytes)?;
+    Ok(Some(path))
 }
 
 async fn write_subtitles(
@@ -1191,6 +1300,29 @@ fn json3_url(base: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/// The output template, with `-P/--paths` in front when it was given.
+fn output_template(cli: &Cli) -> String {
+    let Some(dir) = &cli.paths else {
+        return cli.output.clone();
+    };
+    let dir = expand_tilde(dir);
+    if std::path::Path::new(&cli.output).is_absolute() {
+        return cli.output.clone();
+    }
+    format!("{}/{}", dir.display(), cli.output)
+}
+
+/// Turn "~/x" into the real path.
+fn expand_tilde(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
 
 /// Apply the file name rules the user asked for.
 fn apply_name_rules(path: PathBuf, cli: &Cli) -> PathBuf {
@@ -1402,7 +1534,7 @@ fn remove_stale_parts(details: &VideoDetails, pctx: &PlaylistContext, cli: &Cli)
         filename: String::new(),
         epoch: 0,
     };
-    let out_path = PathBuf::from(output::sanitize_path(&output::render(&cli.output, &vars)));
+    let out_path = PathBuf::from(output::sanitize_path(&output::render(&output_template(cli), &vars)));
     let Some(stem) = out_path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
         return;
     };
@@ -1670,6 +1802,23 @@ mod tests {
         let mut full = vec!["ytgrab", "https://example.com/watch?v=abc"];
         full.extend_from_slice(args);
         Cli::parse_from(full)
+    }
+
+    #[test]
+    fn paths_prefix_the_output() {
+        let c = cli(&["-P", "/tmp/out"]);
+        assert_eq!(output_template(&c), "/tmp/out/%(title)s.%(ext)s");
+
+        // An absolute template wins.
+        let c = cli(&["-P", "/tmp/out", "-o", "/other/x.%(ext)s"]);
+        assert_eq!(output_template(&c), "/other/x.%(ext)s");
+    }
+
+    #[test]
+    fn a_tilde_is_expanded() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde(Path::new("~/x")), home.join("x"));
+        assert_eq!(expand_tilde(Path::new("/abs/x")), Path::new("/abs/x"));
     }
 
     #[test]

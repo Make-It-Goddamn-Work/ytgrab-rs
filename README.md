@@ -239,6 +239,34 @@ ytgrab --print-to-file "%(id)s" ids.txt --skip-download "https://youtu.be/..."
 `%(duration)s` is in seconds and `%(duration_string)s` is formatted
 (`3:33`), the same as yt-dlp.
 
+## Coming from yt-dlp
+
+The options you already know work here, including the short forms:
+
+| yt-dlp | ytgrab |
+|---|---|
+| `-F` | `-F`, `--list-formats` |
+| `-j` | `-j`, `--dump-json` |
+| `-x --audio-format mp3` | the same, or `-t mp3` |
+| `-t mp3` / `--preset-alias` | `-t mp3`, `aac`, `mp4`, `mkv`, `sleep` |
+| `-N 8` | `-N 8`, `--fragments 8` |
+| `-I 1:3,7` | `-I`, `--playlist-items` |
+| `-P DIR` | `-P`, `--paths` (a `~` is expanded) |
+| `-a urls.txt` | `-a`, `--batch-file` |
+| `-k` | `-k`, `--keep-files` |
+| `-w` | `-w`, `--no-overwrites` |
+| `-s` | `-s`, `--skip-download` |
+| `-R 5` | `-R`, `--retries` |
+| `--embed-thumbnail`, `--embed-metadata`, `--embed-subs` | the same |
+| `--merge-output-format mkv` | the same |
+| `-o`, `-f`, `-q`, `-v` | the same |
+
+A URL with both `v=` and `list=` downloads the playlist, as yt-dlp does; use
+`--no-playlist` for just the video.
+
+Not supported: anything that needs an account (`--username`, `--password`),
+`--impersonate`, live streams, and the other sites yt-dlp handles.
+
 ## Cookies
 
 ```sh

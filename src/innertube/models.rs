@@ -275,20 +275,34 @@ impl Format {
         list.get(1).copied()
     }
 
-    /// Container extension: `mp4`, `webm`, ...
+    /// Container extension: `mp4`, `webm`, `m4a`, ...
     pub fn ext(&self) -> String {
-        if let Some(c) = &self.container {
+        let base = if let Some(c) = &self.container {
             if !c.is_empty() {
-                return c.clone();
+                c.clone()
+            } else {
+                String::new()
             }
-        }
-        if let Some(m) = &self.mime_type {
-            if let Some(sub) = m.split('/').nth(1) {
-                let sub = sub.split(';').next().unwrap_or(sub);
-                return sub.to_string();
+        } else {
+            String::new()
+        };
+        let base = if !base.is_empty() {
+            base
+        } else if let Some(m) = &self.mime_type {
+            match m.split('/').nth(1) {
+                Some(sub) => sub.split(';').next().unwrap_or(sub).to_string(),
+                None => "bin".to_string(),
             }
+        } else {
+            "bin".to_string()
+        };
+
+        // An audio-only MP4 stream is an m4a file (this is what yt-dlp
+        // calls it, and it makes `[ext=m4a]` selectors work).
+        if base == "mp4" && self.is_audio_only() {
+            return "m4a".to_string();
         }
-        "bin".to_string()
+        base
     }
 
     pub fn size_bytes(&self) -> Option<u64> {

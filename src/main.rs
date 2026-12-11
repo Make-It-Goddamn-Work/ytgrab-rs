@@ -21,6 +21,13 @@ fn find_config(args: &[std::ffi::OsString]) -> Option<std::path::PathBuf> {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so `ytgrab ... | head` would panic when head
+    // exits. Restore the usual Unix behaviour.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     // A config file is applied first, so the command line wins.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let config = find_config(&args);
