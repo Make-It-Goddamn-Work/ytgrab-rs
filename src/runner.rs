@@ -1307,7 +1307,9 @@ fn output_template(cli: &Cli) -> String {
         return cli.output.clone();
     };
     let dir = expand_tilde(dir);
-    if std::path::Path::new(&cli.output).is_absolute() {
+    // A leading slash is absolute on every platform, even though Windows
+    // does not consider "/x" absolute in `Path::is_absolute`.
+    if cli.output.starts_with('/') || std::path::Path::new(&cli.output).is_absolute() {
         return cli.output.clone();
     }
     format!("{}/{}", dir.display(), cli.output)
