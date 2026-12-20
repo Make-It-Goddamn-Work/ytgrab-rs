@@ -384,6 +384,28 @@ not reachable from a non-GUI shell (verified: `secret-tool` returns nothing
 here), so `--cookies-from-browser` cannot be tested end to end on this
 machine.
 
+## Known limitation: the JS solver goes stale
+
+The solver in `vendor/ejs/` is a pinned copy of yt-dlp/ejs. YouTube changes
+the player script regularly, and when it does the solver stops finding the
+`n`/`sig` function: `no solutions`. That is what happens to some videos today
+(the TV client's URLs are all ciphered and cannot be solved).
+
+Updating it: take `lib.min.js` and `core.min.js` from the current yt-dlp/ejs
+release (or from the installed `yt_dlp_ejs` python package) and replace the
+files in `vendor/ejs/`. The current package layout needs a slightly
+different load sequence than the one in `src/js.rs`:
+
+```js
+// lib.min.js
+Object.assign(globalThis, lib.lib);      // note: lib.lib, not lib
+globalThis.require = (name) => globalThis[name];
+// core.min.js
+```
+
+The Android client does not need any of this: its URLs carry no `n`
+challenge. Only the TV fallback depends on the solver.
+
 ## Bugs found and fixed during the build
 
 - Template renderer emitted the conversion character (`%(title)s` -> `title` + `s`).

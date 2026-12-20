@@ -64,22 +64,93 @@ pub fn preprocess_player(player_js: &str) -> Result<(String, String)> {
 
 /// Solve challenges with an already preprocessed player.
 pub fn solve_preprocessed(preprocessed: &str, challenges: &[String]) -> Result<Vec<String>> {
-    if challenges.is_empty() {
-        return Ok(Vec::new());
+    let solved = solve_url_challenges(preprocessed, challenges, &[])?;
+    Ok(solved.n)
+}
+
+/// What the solver figured out for a list of URLs.
+#[derive(Debug, Default)]
+pub struct Solved {
+    /// The solved `n` values, in the order they were asked for.
+    pub n: Vec<String>,
+    /// The solved signature values, in the order they were asked for.
+    pub sig: Vec<String>,
+}
+
+/// Solve `n` (throttling) and `sig` (signature) challenges in one call.
+pub fn solve_url_challenges(
+    preprocessed: &str,
+    n_challenges: &[String],
+    sig_challenges: &[String],
+) -> Result<Solved> {
+    if n_challenges.is_empty() && sig_challenges.is_empty() {
+        return Ok(Solved::default());
     }
     let context = new_context()?;
+
+    let mut requests = Vec::new();
+    if !n_challenges.is_empty() {
+        requests.push(serde_json::json!({"type": "n", "challenges": n_challenges}));
+    }
+    if !sig_challenges.is_empty() {
+        requests.push(serde_json::json!({"type": "sig", "challenges": sig_challenges}));
+    }
 
     let payload = serde_json::json!({
         "type": "preprocessed",
         "preprocessed_player": preprocessed,
-        "requests": [{
-            "type": "n",
-            "challenges": challenges,
-        }],
+        "requests": requests,
     });
 
     let raw = call_solver(&context, &payload)?;
-    parse_solver_output(&raw, challenges)
+
+    let mut solved = Solved::default();
+    for (index, response) in parse_responses(&raw)?.into_iter().enumerate() {
+        let is_sig = index > 0 || n_challenges.is_empty();
+        let wanted = if is_sig { sig_challenges } else { n_challenges };
+        let mut values = Vec::with_capacity(wanted.len());
+        for challenge in wanted {
+            let value = response
+                .get(challenge)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::other(format!("no solution for challenge {challenge}")))?;
+            values.push(value.to_string());
+        }
+        if is_sig {
+            solved.sig = values;
+        } else {
+            solved.n = values;
+        }
+    }
+    Ok(solved)
+}
+
+/// The `data` object of every response, or an error if the solver failed.
+fn parse_responses(raw: &str) -> Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+    let doc: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| Error::other(format!("bad solver output: {e}")))?;
+    let responses = doc
+        .get("responses")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| Error::other("the solver returned no responses"))?;
+
+    let mut out = Vec::new();
+    for response in responses {
+        if response.get("type").and_then(|t| t.as_str()) == Some("error") {
+            let message = response
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("unknown error");
+            return Err(Error::other(format!("the solver failed: {message}")));
+        }
+        let data = response
+            .get("data")
+            .and_then(|d| d.as_object())
+            .cloned()
+            .ok_or_else(|| Error::other("the solver returned no solutions"))?;
+        out.push(data);
+    }
+    Ok(out)
 }
 
 /// A runtime with the solver scripts loaded.
@@ -132,43 +203,6 @@ fn call_solver(context: &Context, payload: &serde_json::Value) -> Result<String>
     })
 }
 
-/// Pull the solved values out of the solver's JSON reply.
-fn parse_solver_output(raw: &str, challenges: &[String]) -> Result<Vec<String>> {
-    let doc: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| Error::other(format!("bad solver output: {e}")))?;
-
-    let responses = doc
-        .get("responses")
-        .and_then(|r| r.as_array())
-        .ok_or_else(|| Error::other("the solver returned no responses"))?;
-
-    for response in responses {
-        if response.get("type").and_then(|t| t.as_str()) == Some("error") {
-            let message = response
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error");
-            return Err(Error::other(format!("the solver failed: {message}")));
-        }
-    }
-
-    let data = responses
-        .first()
-        .and_then(|r| r.get("data"))
-        .and_then(|d| d.as_object())
-        .ok_or_else(|| Error::other("the solver returned no solutions"))?;
-
-    let mut out = Vec::with_capacity(challenges.len());
-    for challenge in challenges {
-        let value = data
-            .get(challenge)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::other(format!("no solution for challenge {challenge}")))?;
-        out.push(value.to_string());
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,16 +224,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_solver_output() {
-        let raw = r#"{"type":"result","responses":[{"type":"result","data":{"abc":"xyz"}}]}"#;
-        let out = parse_solver_output(raw, &["abc".to_string()]).unwrap();
-        assert_eq!(out, vec!["xyz".to_string()]);
+    fn solves_both_kinds() {
+        let raw = r#"{"type":"result","responses":[
+            {"type":"result","data":{"n1":"solvedn"}},
+            {"type":"result","data":{"s1":"solvedsig"}}
+        ]}"#;
+        let responses = parse_responses(raw).unwrap();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].get("n1").unwrap(), "solvedn");
+        assert_eq!(responses[1].get("s1").unwrap(), "solvedsig");
     }
 
     #[test]
     fn reports_solver_errors() {
         let raw = r#"{"type":"result","responses":[{"type":"error","error":"boom"}]}"#;
-        assert!(parse_solver_output(raw, &["abc".to_string()]).is_err());
+        assert!(parse_responses(raw).is_err());
     }
 }
 

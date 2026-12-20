@@ -607,16 +607,6 @@ async fn download_video(
             crate::exec::run(command, &vars, std::path::Path::new("")).await?;
         }
 
-        // Print the requested fields.
-        let printed = print_fields(cli, &details, video_id, pctx);
-        let _ = printed;
-
-        // Printing implies "do not download", like yt-dlp, unless the user
-        // explicitly asked for the sidecar files of a skipped download.
-        if printed && !cli.skip_download {
-            return Ok(DownloadOutcome::Skipped);
-        }
-
         // Drop the formats that are too big or too small. If nothing is
         // left the video is skipped, the way yt-dlp does it.
         let formats = filter_by_size(formats, cli)?;
@@ -635,6 +625,17 @@ async fn download_video(
             &failed_formats,
             !failed_formats.is_empty(),
         )?;
+
+        // Print the requested fields.
+        let printed = print_fields(cli, &details, video_id, pctx, &selection);
+        let _ = printed;
+
+        // Printing implies "do not download", like yt-dlp, unless the user
+        // explicitly asked for the sidecar files of a skipped download.
+        if printed && !cli.skip_download {
+            return Ok(DownloadOutcome::Skipped);
+        }
+
 
         if cli.get_url {
             for f in selection.videos.iter().chain(selection.audios.iter()) {
@@ -700,51 +701,83 @@ async fn download_video(
 
         // Extracting audio never needs the video stream at all.
         if cli.extract_audio {
-            let audio = match selection.audios.first() {
+            let mut audio = match selection.audios.first() {
                 Some(a) => a.clone(),
                 None => formats::best_audio_only(&formats, cli.prefer_opus)?,
             };
-            let out_path = extract_audio_only(dl, cli, &details, &audio, pctx, video_id).await?;
+            let mut attempt =
+                extract_audio_only(dl, cli, &details, &audio, pctx, video_id).await;
 
-            // The same follow-up work as a normal download.
-            if let Some(archive) = archive {
-                archive.record(video_id, &details.title)?;
+            // A separate audio stream can be refused by googlevideo, or only
+            // offered ciphered. A combined stream carries the same audio and
+            // is usually served in full, so it is the second choice.
+            if attempt.is_err() {
+                if let Some(combined) = formats
+                    .iter()
+                    .filter(|f| f.is_combined() && f.url.is_some())
+                    .max_by_key(|f| f.height())
+                    .cloned()
+                {
+                    if !cli.quiet {
+                        eprintln!(
+                            "no usable audio-only stream; taking the audio from the combined stream instead"
+                        );
+                    }
+                    audio = combined;
+                    attempt = extract_audio_only(dl, cli, &details, &audio, pctx, video_id).await;
+                }
             }
-            if let Some(command) = &cli.exec {
-                let mut vars = TemplateVars {
-                    title: details.title.clone(),
-                    id: video_id.to_string(),
-                    ext: cli.audio_format.clone(),
-                    uploader: details.author.clone().unwrap_or_default(),
-                    duration_secs: details.duration_secs(),
-                    resolution: String::new(),
-                    format_id: audio.itag.to_string(),
-                    playlist_index: pctx.index,
-                    playlist_title: pctx.title.clone(),
-                    playlist_id: pctx.id.clone(),
-                    filepath: out_path.to_string_lossy().to_string(),
-                    filename: out_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    epoch: chrono::Utc::now().timestamp() as u64,
-                };
-                vars.filepath = out_path.to_string_lossy().to_string();
-                crate::exec::run(command, &vars, &out_path).await?;
+
+            match attempt {
+                Ok(out_path) => {
+                    if let Some(archive) = archive {
+                        archive.record(video_id, &details.title)?;
+                    }
+                    if let Some(command) = &cli.exec {
+                        let vars = TemplateVars {
+                            title: details.title.clone(),
+                            id: video_id.to_string(),
+                            ext: cli.audio_format.clone(),
+                            uploader: details.author.clone().unwrap_or_default(),
+                            duration_secs: details.duration_secs(),
+                            resolution: String::new(),
+                            format_id: audio.itag.to_string(),
+                            playlist_index: pctx.index,
+                            playlist_title: pctx.title.clone(),
+                            playlist_id: pctx.id.clone(),
+                            filepath: out_path.to_string_lossy().to_string(),
+                            filename: out_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            epoch: chrono::Utc::now().timestamp() as u64,
+                        };
+                        crate::exec::run(command, &vars, &out_path).await?;
+                    }
+                    let parent = out_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let stem = out_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "audio".into());
+                    write_sidecars(
+                        it, dl, cli, &player, &details, &selection, &parent, &stem, video_id,
+                    )
+                    .await?;
+                    return Ok(DownloadOutcome::Downloaded);
+                }
+                Err(Error::SignedUrl { status, itag }) if !use_tv => {
+                    use_tv = true;
+                    eprintln!(
+                        "googlevideo refused format {itag} (HTTP {status}); \
+                         retrying through the TV client"
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            let parent = out_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let stem = out_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "audio".into());
-            write_sidecars(
-                it, dl, cli, &player, &details, &selection, &parent, &stem, video_id,
-            )
-            .await?;
-            return Ok(DownloadOutcome::Downloaded);
         }
 
         match download_streams(it, dl, cli, &player, &details, &selection, pctx, video_id).await {
@@ -922,6 +955,40 @@ async fn download_streams(
     pctx: &PlaylistContext,
     video_id: &str,
 ) -> Result<DownloadOutcome> {
+    // An audio-only selection (for example `-f 140`) needs no video at all.
+    if selection.videos.is_empty() {
+        let audio = selection
+            .audios
+            .first()
+            .ok_or_else(|| Error::other("no stream selected"))?;
+        let mut audio_cli = cli.clone();
+        audio_cli.extract_audio = true;
+        audio_cli.audio_format = audio.ext();
+        let out_path = extract_audio_only(dl, &audio_cli, details, audio, pctx, video_id).await?;
+        if let Some(command) = &cli.exec {
+            let vars = TemplateVars {
+                title: details.title.clone(),
+                id: video_id.to_string(),
+                ext: audio.ext(),
+                uploader: details.author.clone().unwrap_or_default(),
+                duration_secs: details.duration_secs(),
+                resolution: String::new(),
+                format_id: audio.itag.to_string(),
+                playlist_index: pctx.index,
+                playlist_title: pctx.title.clone(),
+                playlist_id: pctx.id.clone(),
+                filepath: out_path.to_string_lossy().to_string(),
+                filename: out_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                epoch: chrono::Utc::now().timestamp() as u64,
+            };
+            crate::exec::run(command, &vars, &out_path).await?;
+        }
+        return Ok(DownloadOutcome::Downloaded);
+    }
+
     let video = selection
         .videos
         .first()
@@ -1445,14 +1512,19 @@ fn print_fields(
     details: &VideoDetails,
     video_id: &str,
     pctx: &PlaylistContext,
+    selection: &formats::Selection,
 ) -> bool {
+    let chosen = selection
+        .videos
+        .first()
+        .or_else(|| selection.audios.first());
     let vars = TemplateVars {
         title: details.title.clone(),
         id: video_id.to_string(),
-        ext: String::new(),
+        ext: chosen.map(|f| f.ext()).unwrap_or_default(),
         uploader: details.author.clone().unwrap_or_default(),
         duration_secs: details.duration_secs(),
-        resolution: String::new(),
+        resolution: chosen.map(resolution_of).unwrap_or_default(),
         format_id: String::new(),
         playlist_index: pctx.index,
         playlist_title: pctx.title.clone(),

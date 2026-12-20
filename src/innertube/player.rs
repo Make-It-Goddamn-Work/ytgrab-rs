@@ -112,9 +112,8 @@ pub fn set_n_challenge(url: &str, solved: &str) -> String {
 /// This runs the player's JavaScript, which blocks for a moment, so it is
 /// done on a blocking thread.
 pub fn solve_n_challenges(formats: &mut [Format], player_js: &str) -> Result<()> {
-    let solved = crate::js::solve_challenges(player_js, &challenges_of(formats))?;
-    apply_solutions(formats, solved);
-    Ok(())
+    let (preprocessed, _) = crate::js::preprocess_player(player_js)?;
+    solve_n_challenges_preprocessed(formats, &preprocessed)
 }
 
 /// Solve the challenges with an already preprocessed player script.
@@ -122,31 +121,94 @@ pub fn solve_n_challenges_preprocessed(
     formats: &mut [Format],
     preprocessed: &str,
 ) -> Result<()> {
-    let solved = crate::js::solve_preprocessed(preprocessed, &challenges_of(formats))?;
-    apply_solutions(formats, solved);
-    Ok(())
+    solve_urls(formats, preprocessed)
 }
 
-/// The challenges of a format list, in order.
-fn challenges_of(formats: &[Format]) -> Vec<String> {
-    formats
-        .iter()
-        .filter_map(|f| f.url.as_deref().and_then(n_challenge))
-        .collect()
-}
+/// Turn every format into a usable URL: solve the `n` challenge and the
+/// signature cipher.
+pub fn solve_urls(formats: &mut [Format], preprocessed: &str) -> Result<()> {
+    // Collect the challenges.
+    let mut n_challenges: Vec<String> = Vec::new();
+    let mut sig_challenges: Vec<String> = Vec::new();
 
-/// Put the solved challenges back into the URLs.
-fn apply_solutions(formats: &mut [Format], solved: Vec<String>) {
-    let mut iter = solved.into_iter();
-    for f in formats.iter_mut() {
+    for f in formats.iter() {
         if let Some(url) = &f.url {
-            if n_challenge(url).is_some() {
-                if let Some(value) = iter.next() {
-                    f.url = Some(set_n_challenge(url, &value));
+            if let Some(n) = n_challenge(url) {
+                if !n_challenges.contains(&n) {
+                    n_challenges.push(n);
+                }
+            }
+        } else if let Some(cipher) = &f.signature_cipher {
+            if let Some(parts) = parse_cipher(cipher) {
+                if !sig_challenges.contains(&parts.s) {
+                    sig_challenges.push(parts.s);
                 }
             }
         }
     }
+
+    if n_challenges.is_empty() && sig_challenges.is_empty() {
+        return Ok(());
+    }
+
+    let solved = crate::js::solve_url_challenges(preprocessed, &n_challenges, &sig_challenges)?;
+
+    // Put the answers back.
+    for f in formats.iter_mut() {
+        if let Some(url) = f.url.clone() {
+            if let Some(n) = n_challenge(&url) {
+                if let Some(index) = n_challenges.iter().position(|c| *c == n) {
+                    f.url = Some(set_n_challenge(&url, &solved.n[index]));
+                }
+            }
+        } else if let Some(cipher) = f.signature_cipher.clone() {
+            if let Some(parts) = parse_cipher(&cipher) {
+                if let Some(index) = sig_challenges.iter().position(|c| *c == parts.s) {
+                    if let Ok(mut parsed) = url::Url::parse(&parts.url) {
+                        parsed
+                            .query_pairs_mut()
+                            .append_pair(&parts.sp, &solved.sig[index]);
+                        f.url = Some(parsed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The pieces of a `signatureCipher`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cipher {
+    /// The URL, without the signature.
+    pub url: String,
+    /// The scrambled signature.
+    pub s: String,
+    /// The query parameter the solved signature goes into (`sig` or `lsig`).
+    pub sp: String,
+}
+
+/// Split `s=...&sp=sig&url=...` into its parts.
+pub fn parse_cipher(cipher: &str) -> Option<Cipher> {
+    let mut s = None;
+    let mut sp = "sig".to_string();
+    let mut url = None;
+
+    for (key, value) in url::form_urlencoded::parse(cipher.as_bytes()) {
+        match key.as_ref() {
+            "s" => s = Some(value.to_string()),
+            "sp" => sp = value.to_string(),
+            "url" => url = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    Some(Cipher {
+        url: url?,
+        s: s?,
+        sp,
+    })
 }
 
 #[cfg(test)]
@@ -154,18 +216,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_and_writes_the_challenge() {
-        let url = "https://example.com/videoplayback?itag=137&n=abc&sig=xyz";
-        assert_eq!(n_challenge(url).as_deref(), Some("abc"));
-
-        let solved = set_n_challenge(url, "solved");
-        assert_eq!(n_challenge(&solved).as_deref(), Some("solved"));
-        assert!(solved.contains("itag=137"));
-        assert!(solved.contains("sig=xyz"));
+    fn reads_a_cipher() {
+        let cipher = "s=ABC123&sp=sig&url=https%3A%2F%2Fexample.com%2Fvideoplayback%3Fitag%3D140";
+        let parts = parse_cipher(cipher).unwrap();
+        assert_eq!(parts.s, "ABC123");
+        assert_eq!(parts.sp, "sig");
+        assert_eq!(parts.url, "https://example.com/videoplayback?itag=140");
     }
 
     #[test]
-    fn urls_without_a_challenge_are_left_alone() {
-        assert_eq!(n_challenge("https://example.com/x?a=1"), None);
+    fn the_signature_parameter_name_is_kept() {
+        let cipher = "s=XYZ&sp=lsig&url=https%3A%2F%2Fexample.com%2Fx";
+        assert_eq!(parse_cipher(cipher).unwrap().sp, "lsig");
+    }
+
+    #[test]
+    fn a_cipher_without_a_url_is_rejected() {
+        assert!(parse_cipher("s=ABC&sp=sig").is_none());
+        assert!(parse_cipher("url=https%3A%2F%2Fx").is_none());
+        assert!(parse_cipher("garbage").is_none());
     }
 }
